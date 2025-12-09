@@ -4,7 +4,7 @@ import numpy as np
 from natsort import natsorted
 
 class SQGData:
-    def __init__(self, truth_path='SQG.npy', noise_path='inverted_SQG.npy', data_std=2660.0):
+    def __init__(self, truth_path='../SQG.npy', noise_path='../inverted_SQG.npy', data_std=2660.0):
         """
         初始化并加载SQG数据。
         参数：
@@ -58,8 +58,8 @@ class SQGTrajData:
 
     def __init__(
         self,
-        truth_folder="../sqg_subset",
-        noise_folder="../inverted_sqg_subset",
+        truth_folder="../../sqg_subset",
+        noise_folder="../../inverted_sqg_subset",
         data_std=2660.0
     ):
         self.truth_folder = truth_folder
