@@ -13,6 +13,7 @@ from tqdm import tqdm
 from .diffusion_networks import SongUNet
 from .dataset import SQGLeadTimeDataset, DATA_TRAIN, DATA_VAL
 from .loss import flow_matching_loss
+import argparse
 
 
 """
@@ -147,7 +148,6 @@ def build_model(device):
 
     print(f'Parameters: {sum(p.numel() for p in model.parameters()):,}')
     return model
-
 
 # ============================================================================
 # Training
@@ -335,7 +335,6 @@ def plot_losses(train_losses, val_losses):
 
 
 if __name__ == '__main__':
-    import argparse
 
     p = argparse.ArgumentParser(description='Conditional flow-matching training.')
     p.add_argument('--resume', action='store_true',

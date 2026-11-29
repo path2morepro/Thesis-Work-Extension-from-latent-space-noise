@@ -339,6 +339,7 @@ def pixel_level_test(Z, ds='euler'):
     return pss, pz, pchi2
 
 def p_histogram(p, title, flex_scale=False, save=False, fine_bins=False, ds='euler'):
+
     assert title in ["z-test", "chi-square", "Sharpiral-Wilk"], "only z-test, chi-square, Sharpiral-Wilk are supported"
     L, D = p.shape
     if flex_scale:
@@ -348,7 +349,7 @@ def p_histogram(p, title, flex_scale=False, save=False, fine_bins=False, ds='eul
     n_bins = 40 if fine_bins else 20
     for lead, ax in enumerate(axes.ravel()[:L]):
         ax.hist(p[lead], bins=n_bins, range=(0, 1))
-        ax.set_title(rf"$t_k={lead + 1}$", fontsize=9)
+        ax.set_title(rf"$t_{lead + 1}$", fontsize=9)
     for ax in axes.ravel()[L:]:
         ax.set_visible(False)
     fig.tight_layout()
@@ -357,6 +358,23 @@ def p_histogram(p, title, flex_scale=False, save=False, fine_bins=False, ds='eul
     else:
         plt.show()
 
+def p_histogram_visual(p, title, t, ds='euler'):
+    # only plot the first t lead times 
+    n_bins = 40
+    if t == 1:
+        fig, ax = plt.subplots()
+        ax.hist(p[0], bins=n_bins, range = (0,1))
+        ax.set_title(rf"$t_k={t}$")
+        fig.savefig(f"{result_dir(ds)}/{title}_p-values_fineleads.png", dpi=600)
+        plt.close(fig)
+    else:
+        fig, axes = plt.subplots(2, t//2, figsize=(15, 5))
+        for lead, ax in enumerate(axes.ravel()):
+            ax.hist(p[lead], bins=n_bins, range=(0,1))
+            ax.set_title(rf"$t_{lead + 1}$")
+        fig.tight_layout()
+        fig.savefig(f"{result_dir(ds)}/{title}_p-values_fineleads.png", dpi=600)
+        plt.close(fig)
 
 def mean_band(x):
     """x: (N, L). Returns mean and 95% CI across trajectories, per lead."""

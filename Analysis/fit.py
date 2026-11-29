@@ -1,9 +1,14 @@
 
 from utils import *
+import sys
 import math
 import numpy as np
 import torch
 from torch.nn.functional import silu, softplus
+
+if str(ROOT.parent) not in sys.path:
+    sys.path.append(str(ROOT.parent))                 # Condition_model lives next to Analysis/
+from Condition_model.forecasting import ALPHA_CONST
 
 invert_euler960 = ROOT.parent / 'data' / 'invert' / 'from_val'
 invert_rk4150 = ROOT.parent / 'data' / 'invert' / 'from_val_rk4'
@@ -25,7 +30,7 @@ class TrajDataset():
         Z, traj_ids, anchors = load_invert(path)
         n_train = int(len(Z) * train_frac)
         part = slice(None, n_train) if split == 'train' else slice(n_train, None)   # split exactly once
-
+        self.meta = traj_ids[part]
         self.Z = torch.from_numpy(Z[part]).to(device)                   # (n, L, C, H, W)
         if condition:
             meta = torch.tensor(np.stack([traj_ids[part], anchors[part]], 1))
@@ -123,8 +128,10 @@ class TimeVaryingOU(torch.nn.Module):
         self.out = torch.nn.Linear(hidden_dim, out_dim or n_heads)
         torch.nn.init.zeros_(self.out.weight)
         torch.nn.init.zeros_(self.out.bias)
-        # start at sigma = 1 (softplus(0.541) = 1), c2 = softplus(0.07) ~ 0.73 -> alpha ~ 0.7
-        self.out.bias.data[:n_heads] = torch.tensor([0.541, 0.07] if fit_sigma else [0.07])
+        # start exactly at the constant OU: alpha = ALPHA_CONST <=> c2 = -2 log(alpha),
+        # and bias = softplus^-1(c2) = log(exp(c2) - 1)  (~ -0.035);  sigma = 1 (softplus(0.541) = 1)
+        c2_bias = math.log(math.expm1(-2 * math.log(ALPHA_CONST)))
+        self.out.bias.data[:n_heads] = torch.tensor([0.541, c2_bias] if fit_sigma else [c2_bias])
 
     def features(self, lead):
         """lead: (K,) -> MLP output (K, C, H|1, W, out_dim). Each (lead, ch, x, y) is evaluated once."""
@@ -242,7 +249,10 @@ def c2_mle(batch, model):
     return loss.mean(), loss.numel()
 
 def c2_mle_without_x0(batch, model):
-    """Learn c2 only: z is treated as unit variance, so only alpha = exp(-c2/2) is fitted."""
+    """
+    Learn c2 only: z is treated as unit variance, so only alpha = exp(-c2/2) is fitted.
+    also I need to add the reference line indicating MLE of constant OU
+    """
     lead, z_prev, z_next, _ = batch
     c2 = model(lead)                            # c^2 on interval [k-1, k], broadcasts to (b, K, C, H, W)
     alpha = torch.exp(-0.5 * c2)                    # dt = 1 h
@@ -251,12 +261,25 @@ def c2_mle_without_x0(batch, model):
     return loss.mean(), loss.numel()
 
 
+def constant_ou_nll(ds, alpha_ref=ALPHA_CONST):
+    """Reference line: NLL per loss term of a constant OU (alpha = lag-1 correlation, nothing trained).
+    Same loss as c2_mle / c2_mle_without_x0, so it is only comparable to those two."""
+    oma2_ref = 1 - alpha_ref**2
+    total_ref = 0.0
+    with torch.no_grad():
+        for _, z_prev, z_next, _ in ds.iterate_batches():
+            loss_ref = 0.5 * (math.log(oma2_ref) + (z_next - alpha_ref * z_prev)**2 / oma2_ref)
+            total_ref += loss_ref.mean().item() * loss_ref.numel()
+    return total_ref / ds.size
+
+
 # ----------------------------------------------------------------------------- training
 def train(model, train_ds, val_ds, loss_fn, epochs=150, lr=1e-3, weight_decay=1e-4, cosine=True,
           print_every=10, patience=None, min_delta=1e-5):
     """AdamW + cosine learning-rate schedule stepped every batch, as tuned in time-varying.ipynb.
     One epoch = n_traj / traj_per_batch optimizer steps (15 for 120 train trajectories), hence many epochs.
 
+    history['train'/'val'/'lr'][e] is epoch e; epoch 0 is the untrained model (evaluated, not trained).
     The model is left at its LAST epoch. history['best_state'] holds a copy of the best-val state.
     Optional early stop: patience = epochs without val improving by more than min_delta (None = off).
     Note that val nll moves ~5e-4 between epochs and the cosine schedule plans for all `epochs`,
@@ -269,10 +292,18 @@ def train(model, train_ds, val_ds, loss_fn, epochs=150, lr=1e-3, weight_decay=1e
     steps_per_epoch = math.ceil(train_ds.n / train_ds.traj_per_batch)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs * steps_per_epoch) if cosine else None
 
-    history = {'train': [], 'val': [], 'lr': []}
-    best = (float('inf'), None, -1)                            # (val, state, epoch index) under the min_delta rule
+    # constant-OU reference: does not depend on the model, so computed once per split
+    history = {'loss_ref_train': constant_ou_nll(train_ds), 'loss_ref': constant_ou_nll(val_ds)}
+    print(f"constant OU reference  train nll {history['loss_ref_train']:.4f}  val nll {history['loss_ref']:.4f}")
+
+    # epoch 0 = the untrained model, so list index = epoch number in history['train'/'val'/'lr']
+    history['train'] = [evaluate(model, train_ds, loss_fn)]
+    history['val'] = [evaluate(model, val_ds, loss_fn)]
+    history['lr'] = [optimizer.param_groups[0]['lr']]
+    print(f"epoch 0/{epochs}  train nll {history['train'][-1]:.4f}  val nll {history['val'][-1]:.4f}")
+    best = (history['val'][0], {k: v.detach().clone() for k, v in model.state_dict().items()}, 0)   # (val, state, epoch)
     wait = 0                                                     # epochs since the last val improvement
-    for epoch in range(epochs):
+    for epoch in range(1, epochs + 1):
         model.train()
         total = 0.0
         for batch in train_ds.iterate_batches():
@@ -286,39 +317,44 @@ def train(model, train_ds, val_ds, loss_fn, epochs=150, lr=1e-3, weight_decay=1e
         history['train'].append(total / train_ds.size)
         history['lr'].append(optimizer.param_groups[0]['lr'])
 
-        model.eval()
-        total = 0.0
-        with torch.no_grad():
-            for batch in val_ds.iterate_batches():
-                loss, n = loss_fn(batch, model)
-                total += loss.item() * n
-        history['val'].append(total / val_ds.size)
+        history['val'].append(evaluate(model, val_ds, loss_fn))
         if history['val'][-1] < best[0] - min_delta:
             best = (history['val'][-1], {k: v.detach().clone() for k, v in model.state_dict().items()}, epoch)
             wait = 0
         else:
             wait += 1
 
-        if (epoch + 1) % print_every == 0 or epoch == 0 or epoch == epochs - 1:
-            print(f"epoch {epoch + 1}/{epochs}  train nll {history['train'][-1]:.4f}  val nll {history['val'][-1]:.4f}")
+        if epoch % print_every == 0 or epoch == 1 or epoch == epochs:
+            print(f"epoch {epoch}/{epochs}  train nll {history['train'][-1]:.4f}  val nll {history['val'][-1]:.4f}")
         if patience is not None and wait >= patience:
-            print(f"early stop at epoch {epoch + 1}: no val improvement for {patience} epochs")
+            print(f"early stop at epoch {epoch}: no val improvement for {patience} epochs")
             break
-    print(f"best val nll {best[0]:.5f} at epoch {best[2] + 1}, last val nll {history['val'][-1]:.5f}")
+    print(f"best val nll {best[0]:.5f} at epoch {best[2]}, last val nll {history['val'][-1]:.5f}")
     history['best_state'] = best[1]
-    history['best_epoch'] = best[2]                              # 0-based; the epoch best_state comes from
+    history['best_epoch'] = best[2]                              # epoch number = index into history['val']; 0 = untrained
     return history
+
+
+def evaluate(model, ds, loss_fn):
+    """Mean loss per loss term over one split: eval mode, no gradients."""
+    model.eval()
+    total = 0.0
+    with torch.no_grad():
+        for batch in ds.iterate_batches():
+            loss, n = loss_fn(batch, model)
+            total += loss.item() * n
+    return total / ds.size
 
 
 def plot_history(history, path, title=''):
     """Train / val nll per epoch (top) and learning rate (bottom), saved to `path`."""
     fig, (ax, ax_lr) = plt.subplots(2, 1, figsize=(7, 6), sharex=True, gridspec_kw={'height_ratios': [3, 1]})
-    epochs = np.arange(1, len(history['train']) + 1)
+    epochs = np.arange(len(history['train']))                    # 0 = untrained model
     ax.plot(epochs, history['train'], label='train')
     ax.plot(epochs, history['val'], label='val')
     best = history.get('best_epoch', int(np.argmin(history['val'])))   # argmin only for old histories
     ax.scatter(epochs[best], history['val'][best], color='tab:red', zorder=3,
-               label=f"best val {history['val'][best]:.4f} (epoch {best + 1})")
+               label=f"best val {history['val'][best]:.4f} (epoch {best})")
     ax.set_ylabel('NLL per loss term')
     ax.set_title(title)
     ax.grid(alpha=0.3)
@@ -335,15 +371,19 @@ def plot_history(history, path, title=''):
 def plot_loss(history, path):
     """Train / val nll per epoch, saved to `path`."""
     fig, ax = plt.subplots(figsize=(7, 4))
-    epochs = np.arange(1, len(history['train']) + 1)
-    ax.plot(epochs, history['train'], label='train')
-    ax.plot(epochs, history['val'], label='val')
+    epochs = np.arange(len(history['train']))                    # 0 = untrained model
+    ax.plot(epochs, history['train'], label='train', color='tab:blue')
+    ax.plot(epochs, history['val'], label='validation', color='tab:orange')
+    # dashed = constant OU on the same split, same colour as the curve it should be compared with
+    ax.axhline(history['loss_ref_train'], color='tab:blue', ls='--', label=rf'constant OU, train ($\alpha$={ALPHA_CONST:.3f})')
+    ax.axhline(history['loss_ref'], color='tab:orange', ls='--', label='constant OU, validation')
     best = history.get('best_epoch', int(np.argmin(history['val'])))   # argmin only for old histories
     ax.scatter(epochs[best], history['val'][best], color='tab:red', zorder=3,
-               label=f"best val {history['val'][best]:.4f} (epoch {best + 1})")
+               label=f"best val {history['val'][best]:.4f} (epoch {best})")
     ax.set_xlabel('Epoch')
     ax.set_ylabel('Negative Log-Likelihood')
-    ax.legend()
+    ax.set_xlim(left=0)
+    ax.legend(fontsize=7)
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)

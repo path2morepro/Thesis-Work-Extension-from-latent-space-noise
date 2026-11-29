@@ -21,5 +21,4 @@ model = TimeVaryingOU(emb_dim=64, hidden_dim=256, n_hidden=1, x_dim=0, y_dim=4, 
 history = train(model, train_ds, val_ds, c2_mle_without_x0, epochs=100, lr=1e-3, weight_decay=1e-4,
                 cosine=False, patience=20)
 plot_loss(history, result_path / 'c2_euler_withoutx0.png')
-torch.save(history['best_state'], model_save_path / "c2_euler_withoutx0.pt")      # best-val state; use model.state_dict() for the last epoch
-print('saved', save_path)
+# torch.save(history['best_state'], model_save_path / "c2_euler_withoutx0.pt")      # best-val state; use model.state_dict() for the last epoch

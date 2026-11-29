@@ -4,30 +4,28 @@ import numpy as np
 import torch
 import matplotlib.pyplot as plt
 from natsort import natsorted
-
 from utils import *  
-
-# Condition_model lives next to Analysis/, so put the Thesis repo root on the path.
-if str(ROOT.parent) not in sys.path:
-    sys.path.append(str(ROOT.parent))
-
 import Condition_model.utils as cmu   
 from Condition_model.utils import (compute_rmse, compute_crps, compute_ssr,
                                    compute_metrics, plot_metrics, print_metrics, MetricAccumulator)
 
+data_path = ROOT.parent / 'data'
+figure_path = ROOT / 'Result'
 forecasting_path = ROOT.parent / 'data' / 'predict_constant_alpha'
 
+# 1. 24 hours continuous forecasting metrcs figures
 pred_files  = natsorted(forecasting_path.glob('sample*_predicts.npy'))
 truth_files = natsorted(forecasting_path.glob('sample*_truth.npy'))
-assert len(pred_files) == len(truth_files) > 0, (len(pred_files), len(truth_files))
-
-preds    = np.stack([np.load(f, mmap_mode='r') for f in pred_files]).astype(np.float32, copy=False)   # (n_traj, lead, ens, ...)
-truth    = np.stack([np.load(f, mmap_mode='r') for f in truth_files]).astype(np.float32, copy=False)  # (n_traj, lead, ...)
+preds = np.stack([np.load(f, mmap_mode='r') for f in pred_files]).astype(np.float32, copy=False) 
+truth = np.stack([np.load(f, mmap_mode='r') for f in truth_files]).astype(np.float32, copy=False) 
 preds24 = preds[:, :24, ...]
 truth24 = truth[:, :24, ...]
 
-# visualize SQG dataset
-# visualize the inversion as well
+results = [(torch.from_numpy(preds24[i]), torch.from_numpy(truth24[i])) for i in range(len(preds24))]
+metrics = cmu.compute_metrics(results)
+cmu.plot_metrics(metrics, figure_path / 'metrics24h.png')
+
+# 2. SQG data and latent space data visualization
 visual_basepath = Path('/home/trace/Documents/Msc thesis writing/liuthesis-master/figures')
 X_sample = truth[0, ...]
 Z, _, _ = load_invert(ROOT.parent / 'data' / 'invert' / 'from_val')
@@ -48,14 +46,7 @@ def visualize_frames(data, ts, name):
 visualize_frames(Z_sample, ts, 'latent')
 visualize_frames(X_sample, ts, 'sqg')
 
-
-results = [(torch.from_numpy(preds24[i]), torch.from_numpy(truth24[i])) for i in range(len(preds24))]
-out_path = ROOT / 'Result' 
-metrics = cmu.compute_metrics(results)
-cmu.plot_metrics(metrics, out_path / 'metrics24h.png')
-
-
-
+# 3. Temporal Difference
 preds24_10 = preds24[:, :, :10, ...]   # first 10 members, to match the 10-member runs below
 fixed_noise_path = ROOT.parent / 'data' / 'forecasting' / 'fixed_noise'
 uncorrelated_noise_path = ROOT.parent / 'data' / 'forecasting' / 'uncorrelated_noise'

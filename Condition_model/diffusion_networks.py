@@ -243,7 +243,6 @@ class UNetBlock(torch.nn.Module):
                                out_channels=out_channels, kernel=1, **init_zero)
 
     def forward(self, x, emb):
-        #QUESTION: I haven't figured out this mechanism, claude says it's defined here
         # Feature-wise Linear Modulation
         # take a side input (here, emb), 
         # turn it into a per-channel scale and shift, 
@@ -255,7 +254,6 @@ class UNetBlock(torch.nn.Module):
 
         params = self.affine(emb).unsqueeze(2).unsqueeze(3).to(x.dtype)
         if self.adaptive_scale:
-            #QUESTION: it seems like it would go into this branch I'm really sure about that
             scale, shift = params.chunk(chunks=2, dim=1)
             x = silu(torch.addcmul(shift, self.norm1(x), scale + 1))
         else:
