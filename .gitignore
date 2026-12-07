@@ -16,3 +16,5 @@ archive/
 *.md
 *.sh
 ou_forecast.py
+
+*.npy
