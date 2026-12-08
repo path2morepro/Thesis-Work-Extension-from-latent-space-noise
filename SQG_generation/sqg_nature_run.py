@@ -68,9 +68,10 @@ def run_one(traj_id, out_dir):
     """Integrate one trajectory and write <id>.nc + <id>.npy into out_dir. Returns a status str.
 
     Parallel-safety notes:
-      * seeded per trajectory, so every worker gets a DIFFERENT but reproducible
-        initial condition. Without this, forked workers would share the parent's
-        RNG state and could emit identical trajectories.
+      * unseeded on purpose: every run draws a new initial condition, so the
+        data differ each time. Each call makes its own generator from OS
+        entropy, so no two trajectories share a random stream, whether they
+        run in one process or in several workers.
       * heavy libs are imported inside the worker (HDF5/pyfftw dislike fork).
       * pyfftw gets threads=1: the workers already saturate the cores, so
         per-worker threading would just oversubscribe and slow everything down.
@@ -86,10 +87,7 @@ def run_one(traj_id, out_dir):
     if npy_path.exists():
         return f'{traj_id}: skipped (exists)'
 
-    # Seed = traj_id - 700: the version index of the old 800-trajectory run
-    # (ids 700..1499), kept as it was until the seed scheme is decided.
-    # Ids below 700 give a negative seed, which default_rng rejects.
-    rng = np.random.default_rng(traj_id - 700)
+    rng = np.random.default_rng()          # no seed: fresh OS entropy
 
     pv = rng.normal(0, 100., size=(2, N, N)).astype(float)
 
