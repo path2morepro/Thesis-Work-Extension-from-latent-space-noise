@@ -1,16 +1,32 @@
+import hashlib
+
 import numpy as np
 from pathlib import Path
 from matplotlib.animation import FuncAnimation
 import matplotlib.pyplot as plt
+
+from .config import PROJECT_ROOT
 
 
 # Output locations, anchored to the repo instead of the working directory.
 # These used to be '../Visual/' and '../Performance/metrics.png', which resolve
 # against cwd: launched from the repo root they wrote one level ABOVE the repo,
 # so the figures ended up outside it.
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
 VISUAL_DIR   = PROJECT_ROOT / 'Visual'
 PERF_DIR     = PROJECT_ROOT / 'Performance'
+
+
+def _sha256(path, chunk=1 << 20):
+    """SHA-256 fingerprint of a file, read in 1 MiB chunks.
+
+    Written into every output folder's meta.json for the checkpoint that made
+    it; on resume the folder refuses to grow if the checkpoint has changed.
+    """
+    h = hashlib.sha256()
+    with open(path, 'rb') as fh:
+        for blk in iter(lambda: fh.read(chunk), b''):
+            h.update(blk)
+    return h.hexdigest()
 
 
 # ============================================================================
@@ -83,13 +99,6 @@ def compute_crps(
         return crps_field.mean(axis=(1, 2))  # scalar or per-step
     else:
         return np.mean(crps_field)
-
-
-def compute_ssr(preds: np.ndarray, rmse: np.ndarray) -> np.ndarray:
-    N = preds.shape[1]  # ensemble size
-    spread = np.sqrt(preds.var(axis=1, ddof=1).mean(axis=(1,2,3)))  # unbiased
-    return np.sqrt((N+1)/N) * spread / (rmse + 1e-8)        # with correction
-
 
 
 def print_metrics(
@@ -167,19 +176,22 @@ def visualize_results(results, out_dir=VISUAL_DIR):
 
 
 class MetricAccumulator:
-    """compute_metrics(), but fed one trajectory at a time.
+    """Average RMSE / CRPS / SSR / spread over trajectories, per forecast lead.
 
-    compute_metrics takes the whole `results` list, which means holding every
-    forecast in RAM at once: at 50 trajectories x (99, 20, 2, 64, 64) float32
-    that is 3.2 GiB, and this laptop has about 4 GiB free. Every quantity it
-    computes is a plain sum over trajectories, so accumulating as each one
-    finishes gives bit-identical numbers for 65 MiB of peak instead.
+    Fed one trajectory (or window) at a time instead of a list of all of them:
+    holding every forecast in RAM at once is 3.2 GiB at 50 trajectories x
+    (99, 20, 2, 64, 64) float32, and this laptop has about 4 GiB free. Every
+    quantity is a plain sum over trajectories, so peak memory is one
+    trajectory, about 65 MiB.
+
+    A shorter trajectory (or a later anchor) gives fewer leads; `counts` keeps
+    those entries from dragging the mean down.
 
     Usage:
         acc = MetricAccumulator()
-        for predicts, truth in ...:
+        for predicts, truth in ...:     # (n_lead, ens, C, H, W), (n_lead, C, H, W)
             acc.add(predicts, truth)
-        metrics = acc.finalize()        # same dict compute_metrics returns
+        metrics = acc.finalize()        # rmse, crps, ssr, spread, counts, lead_times
     """
 
     def __init__(self):
@@ -210,7 +222,6 @@ class MetricAccumulator:
 
         T = p.shape[0]
         self._grow(T)
-        # Identical expressions to compute_metrics, so the two agree exactly.
         self._rmse[:T]   += compute_rmse(p.mean(axis=1), t)
         self._spread[:T] += np.sqrt(p.var(axis=1, ddof=1).mean(axis=(1, 2, 3)))
         self._crps[:T]   += compute_crps(p, t)
@@ -232,50 +243,6 @@ class MetricAccumulator:
             'counts':     counts,
             'lead_times': np.arange(1, counts.size + 1),
         }
-
-
-def compute_metrics(results):
-    """Average RMSE / CRPS / SSR over trajectories, per forecast hour.
-
-    Args:
-        results : list of (predicts, truth) from arci
-                  predicts : Tensor (n_lead, ens, levels, H, W)
-                  truth    : Tensor (n_lead,      levels, H, W)
-
-    arci returns its output already flat over lead, so there is no window axis
-    to collapse here. `counts` is kept because a shorter trajectory (or a later
-    anchor) gives fewer leads, and those entries must not drag the mean down.
-    """
-    max_frames = max(p.shape[0] for p, t in results)
-    n_ens      = results[0][0].shape[1]
-
-    rmse_sum   = np.zeros(max_frames)
-    spread_sum = np.zeros(max_frames)
-    crps_sum   = np.zeros(max_frames)
-    counts     = np.zeros(max_frames)
-
-    for predicts, truth in results:
-        T = predicts.shape[0]
-        p = predicts.numpy()
-        t = truth.numpy()
-
-        rmse_sum[:T]   += compute_rmse(p.mean(axis=1), t)
-        spread_sum[:T] += np.sqrt(p.var(axis=1, ddof=1).mean(axis=(1,2,3)))
-        crps_sum[:T]   += compute_crps(p, t)
-        counts[:T]     += 1
-
-    rmse_mean   = rmse_sum   / counts
-    spread_mean = spread_sum / counts
-    crps_mean   = crps_sum   / counts
-    ssr         = np.sqrt((n_ens + 1) / n_ens) * spread_mean / (rmse_mean + 1e-8)
-
-    return {
-        'rmse':       rmse_mean,
-        'crps':       crps_mean,
-        'ssr':        ssr,
-        'counts':     counts,
-        'lead_times': np.arange(1, max_frames + 1),
-    }
 
 
 def plot_metrics(metrics, out_path=None):

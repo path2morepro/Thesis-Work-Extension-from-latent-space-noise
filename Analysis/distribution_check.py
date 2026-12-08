@@ -12,11 +12,11 @@ def distribution_check(path, ds='euler'):
     ref = np.random.randn(N, L, C, H, W)
 
     pss, pz, pchi2 = pixel_level_test(Z, ds=ds)
-    p_histogram_visual(pss, title='Sharpiral-Wilk', t=1, ds=ds)
+    p_histogram_visual(pss, title='Shapiro-Wilk', t=1, ds=ds)
     p_histogram_visual(pz, title='z-test', t=1, ds=ds)
     p_histogram_visual(pchi2, title='chi-square', t=10, ds=ds)
     config = dict(save=True, fine_bins=True, ds=ds)
-    p_histogram(pss, "Sharpiral-Wilk", **config)
+    p_histogram(pss, "Shapiro-Wilk", **config)
     p_histogram(pz, "z-test", **config)
     p_histogram(pchi2,  "chi-square", flex_scale=True, **config)
     # zf_mean, zf_var = global_parameters(Z)

@@ -1,5 +1,4 @@
 import argparse
-import hashlib
 import json
 import re
 import shutil
@@ -10,11 +9,10 @@ import torch
 from tqdm import tqdm
 
 from .samplers import CondSampler
-from .train import SAVE_PATH
-from .dataset import SQGDataset, DATA_PATH, DATA_TRAIN, DATA_VAL, DATA_TEST
+from .config import SAVE_PATH, MAX_LEAD, DATA_PATH, DATA_TRAIN, DATA_VAL, DATA_TEST
+from .dataset import SQGDataset
+from .utils import _sha256
 
-
-MAX_LEAD = 24
 
 OUT_ROOT = DATA_PATH / 'invert'
 
@@ -126,14 +124,6 @@ def choose_anchors(T, k, max_lead, seed, traj_id, existing=()):
     have  = set(keep)
     fresh = [int(a) for a in pool if int(a) not in have]
     return keep + fresh[:max(0, min(k, last + 1) - len(keep))]
-
-
-def _sha256(path, chunk=1 << 20):
-    h = hashlib.sha256()
-    with open(path, 'rb') as fh:
-        for blk in iter(lambda: fh.read(chunk), b''):
-            h.update(blk)
-    return h.hexdigest()
 
 
 def _write_meta(path, meta):

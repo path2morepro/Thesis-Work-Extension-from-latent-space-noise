@@ -1,30 +1,47 @@
-import hashlib
+"""Every forecast goes through this module, and forecasting.sh calls only it.
+
+    python -m Condition_model.forecasting --mode continuous --latent 0
+    python -m Condition_model.forecasting --mode continuous --latent 1
+    python -m Condition_model.forecasting --mode continuous --latent ou_no_x0
+    python -m Condition_model.forecasting --mode continuous --latent ou_x0
+    python -m Condition_model.forecasting --mode arci       --latent constant
+
+    main()                          the only command line, dispatches on --mode
+      arci       -> perform_arci_forecasting        whole test trajectories,
+                                                    re-anchoring every 24 leads
+      continuous -> perform_continuous_forecasting  leads 1..24 from one anchor
+    forecasting()                   the only call to sampler.sample
+
+--latent is 0 (uncorrelated), 1 (fixed), constant (ALPHA_CONST), any other
+number as the constant alpha, or an OU arm of Condition_model.latents.
+"""
+import argparse
 import json
 import time
-from pathlib import Path
-from typing import Optional, Sequence, Tuple
-import matplotlib.pyplot as plt
+
 import numpy as np
 import torch
 from tqdm.asyncio import tqdm
-from torch.utils.data import Dataset, Subset
-from torch.utils.data import DataLoader
 
 from .samplers import CondSampler
-from .train import SAVE_PATH
-from .dataset import (SQGLeadTimeDataset, SQGDataset, DATA_PATH, DATA_TRAIN,
-                      DATA_VAL, DATA_TEST, DATA_test)
-from .utils import plot_metrics, print_metrics, MetricAccumulator
+from .config import SAVE_PATH, MAX_LEAD, DATA_PATH, DATA_TRAIN, DATA_VAL, DATA_TEST
+from .dataset import SQGDataset
+from .utils import plot_metrics, print_metrics, MetricAccumulator, _sha256
 
 
 def get_latent_chain(ens, n, sample_shape, alpha=1.0, device='cpu'):
     """One AR(1) noise chain of length n per ensemble member.
 
-    get_latents() is called once per AR window, so it RESETS the noise at every
-    window edge: correlation drops to 0 across the 24 / 48 / 72 / 96 boundaries.
-    This builds a single chain spanning the whole rollout instead, so
-    corr(z_i, z_j) = alpha**|i-j| all the way out with no discontinuity — which
-    is what the latent SDE we are fitting actually claims.
+        z_1 = eps_1,   z_k = alpha z_{k-1} + sqrt(1 - alpha^2) eps_k
+
+    so corr(z_i, z_j) = alpha**|i-j|. The arci mode draws ONE chain over the
+    whole rollout, so the correlation runs across the 24 / 48 / 72 / 96 window
+    edges with no reset -- which is what the latent SDE we are fitting claims.
+    The continuous mode draws one chain per window.
+
+    Draw order: z_1 for every member, then one innovation per lead for every
+    member. The per-window seed of perform_continuous_forecasting and the OU
+    latents of Condition_model.latents rely on exactly this order.
 
     Variance preserving: every z[:, i] is standard normal.
     alpha=1.0 is fixed noise, alpha=0.0 is independent noise.
@@ -45,25 +62,81 @@ def get_latent_chain(ens, n, sample_shape, alpha=1.0, device='cpu'):
     return z
 
 
+def forecasting(sampler, z, x0, max_lead=MAX_LEAD, micro_batch=None):
+    """Direct forecast of leads 1..L from x0: the ONLY call to sampler.sample.
+
+    Every lead is its own map Phi(x0, tau) from the same initial state; nothing
+    is chained in the physical state here. arci() chains windows of this.
+
+    Args:
+        sampler     : CondSampler, already loaded
+        z           : (ens, L, C, H, W) latents, lead 1 first
+        x0          : (ens, C, H, W) one initial state per member, or
+                      (C, H, W) shared by all members
+        max_lead    : the lead label is k / max_lead. It is never divided by L:
+                      the model has no notion of absolute time, so the first
+                      step of a short final arci window is still 1/24.
+        micro_batch : rows (member x lead) per sampler call; None sends the
+                      whole window at once. Rows are independent conditional
+                      samples and the network has no cross-batch operation (73
+                      GroupNorm, zero BatchNorm), so this is exact in exact
+                      arithmetic. In fp32 it is NOT bit-identical -- measured
+                      max|diff| ~9e-6, because the batch size feeds into the
+                      reduction order inside the conv/matmul kernels -- which is
+                      ~3000x below the lead-1 RMSE (2.6e-2), so it cannot move
+                      any metric. A genuine row misalignment would show at O(1)
+                      (swapping two members gives 1.2).
+
+    Returns:
+        pred : (ens, L, C, H, W) on cpu
+    """
+    ens, L, C, H, W = z.shape
+    if x0.dim() == 3:
+        x0 = x0.unsqueeze(0).expand(ens, C, H, W)
+
+    labels = torch.arange(1, L + 1, dtype=torch.float32, device=z.device) / max_lead
+
+    # batch-major / lead-minor: [m0 l1..lL, m1 l1..lL, ...]
+    # z0, x_t and lead_times must all agree on it.
+    z0   = z.reshape(ens * L, C, H, W)
+    x_t  = x0.repeat_interleave(L, dim=0)
+    lead = labels.repeat(ens)
+
+    # All three tensors are built in the same order and sliced identically, so
+    # each chunk stays self-consistent and torch.cat restores the row order.
+    rows = ens * L
+    cap  = rows if micro_batch is None else micro_batch
+    if cap >= rows:
+        pred = sampler.sample(z0=z0, x_t=x_t, lead_times=lead)
+    else:
+        pred = torch.cat([
+            sampler.sample(z0=z0[s:s + cap],
+                           x_t=x_t[s:s + cap],
+                           lead_times=lead[s:s + cap])
+            for s in range(0, rows, cap)
+        ], dim=0)
+
+    return pred.reshape(ens, L, C, H, W)                         # sample() returns cpu
+
+
 def arci(
     sampler,
     traj,
     anchor=0,
-    max_lead=24,
-    alpha=0.5, 
+    max_lead=MAX_LEAD,
+    alpha=0.5,
     ens=20,
     latent_fn=None,
     device='cpu',
-    n_micro=1,
-    micro_batch=None,
+    micro_ens=5,
 ):
-    """AR + Continuous forecasting of ONE trajectory, from `anchor` to its end.
+    """AR + continuous-lead forecasting of ONE trajectory, from `anchor` to its end.
 
     The model only knows direct leads 1..max_lead, so reaching the end of a
     100-frame trajectory means re-anchoring on its own forecast every max_lead
     steps. There is no n_ar / max_ar knob: the number of windows is whatever it
     takes to cover the trajectory, ceil(n / max_lead). The old code derived
-    n_ar with a floor division and silently dropped the tail — with anchor=0 it
+    n_ar with a floor division and silently dropped the tail -- with anchor=0 it
     stopped at state 96 and never forecast 97, 98, 99.
 
     Args:
@@ -74,43 +147,22 @@ def arci(
         max_lead  : largest direct lead the model was trained on (24)
         ens       : ensemble members
         latent_fn : optional replacement for get_latent_chain, called as
-                    latent_fn(ens, n, (C, H, W), device) -> (ens, n, C, H, W)
-        n_micro   : how many pieces to cut a full window into. 1 (default)
-                    sends the whole window in one sampler call; 2 halves peak
-                    VRAM, 4 quarters it, and so on. This is the knob to tune —
-                    it is relative, so it keeps working when you change `ens`
-                    and you never have to know a window is ens*max_lead rows.
-                    Exactly equivalent to micro_batch=ens*max_lead/n_micro.
-        micro_batch : absolute cap on rows per call, overriding n_micro when
-                    set. Prefer n_micro; reach for this only to pin VRAM to a
-                    card regardless of ens, since a fixed n_micro lets memory
-                    grow with ens (double ens, double peak).
-
-                    Equivalent in exact arithmetic: the rows of a window are
-                    independent conditional samples and the network has no
-                    cross-batch operation (73 GroupNorm, zero BatchNorm). In
-                    fp32 it is NOT bit-identical — measured max|diff| ~9e-6,
-                    because the batch size feeds into the reduction order inside
-                    the conv/matmul kernels. torch.use_deterministic_algorithms
-                    does not remove this; it only fixes run-to-run variation at
-                    a FIXED shape. The gap is ~3000x below the forecast RMSE at
-                    lead 1 (2.6e-2), so it cannot move any metric; a genuine row
-                    misalignment would show up at O(1) instead (swapping two
-                    ensemble members gives 1.2).
-
-                    It does not touch the AR structure — windows stay
-                    sequential, because each one re-anchors on the previous
-                    window's output.
+                    latent_fn(x0, ens, n, device) -> (ens, n, C, H, W)
+                    with x0 = traj[anchor]
+        micro_ens : members per sampler call, i.e. micro_ens * max_lead rows.
+                    A full window is ens * max_lead rows; 480 rows OOMs on a
+                    6 GB card, so ens=20 needs 5 (120 rows, 2.2 GiB). The cap
+                    is sized from the LARGEST window once: recomputing it per
+                    window would cut the short final window into even smaller
+                    pieces for no memory benefit. It does not touch the AR
+                    structure -- windows stay sequential, because each one
+                    re-anchors on the previous window's output.
 
     Returns:
         predicts : (n, ens, C, H, W)  flat over lead; index 0 is anchor+1
         truth    : (n, C, H, W)       the same frames from `traj`
         with n = T - 1 - anchor  (99 for a 100-frame trajectory from anchor 0)
     """
-    assert n_micro >= 1, f'n_micro must be at least 1, got {n_micro}'
-    assert micro_batch is None or micro_batch >= 1, \
-        f'micro_batch must be at least 1 or None, got {micro_batch}'
-
     T, C, H, W = traj.shape
     n = T - 1 - anchor
     if n <= 0:
@@ -119,18 +171,13 @@ def arci(
         )
 
     # ONE chain over the whole rollout, not one per window.
-
     if latent_fn is None:
         z = get_latent_chain(ens, n, (C, H, W), alpha=alpha, device=device)
     else:
-        z = latent_fn(ens, n, (C, H, W), device)
+        z = latent_fn(traj[anchor], ens, n, device)
     assert z.shape == (ens, n, C, H, W), f'latents shape wrong: {tuple(z.shape)}'
 
-    # Peak memory is set by the LARGEST window (ens*max_lead rows), so size the
-    # chunk from that once, before the loop. Recomputing it per window would cut
-    # the short final window into even smaller pieces for no memory benefit, and
-    # would stop n_micro=k agreeing with micro_batch=ens*max_lead/k.
-    cap = micro_batch if micro_batch is not None else -(-(ens * max_lead) // n_micro)
+    cap = micro_ens * max_lead
 
     truth    = traj[anchor + 1: anchor + 1 + n]
     predicts = torch.zeros(n, ens, C, H, W)
@@ -142,34 +189,8 @@ def arci(
     while done < n:
         L = min(max_lead, n - done)          # 24, 24, 24, 24, 3 for n=99
 
-        # The label is the lead WITHIN this window and is always divided by
-        # max_lead, never by L. The model has no notion of absolute time: the
-        # first step of the last window is 1/24 even though it is +97 h.
-        labels = torch.arange(1, L + 1, dtype=torch.float32, device=device) / max_lead
-
-        # batch-major / lead-minor, the order get_latents has always produced:
-        #   [m0 l0..l(L-1), m1 l0..l(L-1), ...]
-        # z0, x_t and lead_times must all agree on it.
-        z0   = z[:, done:done + L].reshape(ens * L, C, H, W)
-        x_t  = x.repeat_interleave(L, dim=0)
-        lead = labels.repeat(ens)
-
-        # Split the window's rows if asked. All three tensors are built in the
-        # same order and sliced identically, so each chunk stays self-consistent
-        # and torch.cat restores the original row order exactly.
-        #
-        rows = ens * L
-        if cap >= rows:
-            pred = sampler.sample(z0=z0, x_t=x_t, lead_times=lead)
-        else:
-            pred = torch.cat([
-                sampler.sample(z0=z0[s:s + cap],
-                               x_t=x_t[s:s + cap],
-                               lead_times=lead[s:s + cap])
-                for s in range(0, rows, cap)
-            ], dim=0)
-
-        pred = pred.reshape(ens, L, C, H, W)                    # sample() returns cpu
+        pred = forecasting(sampler, z[:, done:done + L], x,
+                           max_lead=max_lead, micro_batch=cap)
         predicts[done:done + L] = pred.transpose(0, 1)
 
         # each member re-anchors on ITS OWN last frame
@@ -178,140 +199,6 @@ def arci(
 
     return predicts, truth
 
-
-def arci_dataset(sampler, ds, n_traj=None, ens=20, alpha=0.5,
-                 latent_fn=None, device='cpu', n_micro=1, micro_batch=None):
-    """Run arci over the first n_traj trajectories of an SQGDataset.
-
-    Returns:
-        results  : list of (predicts, truth), one per trajectory
-        traj_ids : list of int, the file id each result came from
-    """
-    n_traj = len(ds) if n_traj is None else min(n_traj, len(ds))
-
-    results, traj_ids = [], []
-    for i in tqdm(range(n_traj), total=n_traj):
-        traj, traj_id = ds[i]
-        results.append(
-            arci(sampler, traj, ens=ens, alpha=alpha,
-                 latent_fn=latent_fn, device=device,
-                 n_micro=n_micro, micro_batch=micro_batch)
-        )
-        traj_ids.append(traj_id)
-
-    return results, traj_ids
-
-
-# this forecasting function will return truth value for each prediction
-# I can actually do that separately
-# So I still need a function performing prediction only
-def forecast_analysis(
-    sampler,
-    data_dir=DATA_test,
-    seed=42,
-    latents = None,
-    n_traj = None,
-    n_ens = None
-):
-    '''The forecasting function for evaluation learned latent space
-    which means no AR step
-
-    Inputs:
-        latents: numpy array (N, ens, 24, 2, 64, 64)
-    Outputs:
-        preds: (N, ens, 24, 2, 64, 64)
-        truths: (N, 24, 2, 64, 64)
-
-    '''
-    # the number of trajectories forecast and ensemble configuration depends on latents
-    # assume that latents (N, ens, 24, 2, 64, 64)
-    N, ens, leads, levels, H, W = latents.shape
-    assert n_traj == N, "Check if trajectories number matches with latent space data."
-    assert n_ens == ens, "Check if ensemble number mathces with latent space data."
-    assert leads == 24, "Check if leads in latent space data is 24."
-    assert latents.is_cuda, "Run on your GPU."
-    ds = SQGLeadTimeDataset(
-        data_dir         = data_dir,
-        split            = 'test',
-        random_lead_time = False,
-        eval_traj_num = n_traj,
-        seed=seed
-    )
-    loader = DataLoader(ds, batch_size=1, shuffle=False)
-
-    i = 0
-    preds = torch.zeros((n_traj, ens, leads, levels, H, W))
-    truths = torch.zeros((n_traj, leads, levels, H, W))
-    for initial, truth, lead_time, traj_idx, anchor in tqdm(loader, total=len(loader)):
-        truths[i] = truth.squeeze(0)
-        latent = latents[i]  # latent [leads, levels, H , W]
-        # traj_idx      = traj_idx.item()
-        # anchor      = anchor.item()
-
-
-        time_labels = lead_time.squeeze(0).repeat(ens)
-        assert time_labels.shape == (ens * leads,), f"time_labels shape wrong: {time_labels.shape}"
-
-        initials = initial.repeat(ens * leads, 1, 1, 1)
-        assert initials.shape == (ens * leads, levels, H, W), f"initials shape wrong: {initials.shape}"
-
-        # reshape latent into (ens * leads, levels, H, W)
-        latent = latent.reshape(ens * leads, levels, H, W)
-        pred = sampler.sample(z0=latent, x_t=initials, lead_times=time_labels)
-        pred = pred.reshape(ens, leads, levels, H, W).contiguous()
-        preds[i] = pred
-
-        i = i + 1
-
-    return preds.cpu().numpy(), truths.cpu().numpy()
-
-def just_forecasting(latents, x0, sampler):
-    # this should also support round trip
-    # whose latent space data only has 4 dimensions
-    # but because the code in get_latents only allows to have dimension N
-    dim = len(latents.shape)
-    assert dim == 4 or dim == 6, f"This function only support single step forecasting yours be like:{latents.shape}."
-    if dim == 4:
-        ens = 1
-        N = 1
-        L, C, H, W = latents.shape
-    elif dim == 6:
-        N, ens, L, C, H, W = latents.shape
-    sample_shape = (C, H, W)
-
-    latents = latents.reshape(N * ens * L, *sample_shape)
-    if x0.dim() == 3:
-        # one trajectory
-        x0 = x0.unsqueeze(0)
-    x0 = x0.repeat_interleave(ens * L, dim=0)
-    time_labels = (torch.arange(1, L+1, dtype=torch.float32) / L).repeat(N*ens)
-    pred = sampler.sample(z0=latents, x_t=x0, lead_times=time_labels)
-    pred = pred.reshape(N, ens, L, *sample_shape).contiguous()
-    return pred
-
-def get_latents(latent_shape, n_direct, alpha=1.0, device='cpu'):
-    """
-    The noise correlation done in Algorithm 2 reparameterized with alpha instead of rho.
-    Note that this will only affect the direct forecasting, not the iterative timesteps.
-    Variance preserving function for the noise z.
-    alpha=1.0 means fixed noise,
-    alpha=0.0 means uncorrelated noise
-    """
-
-    # about alpha, fixed noise or uncorrelated noise is neither what I want
-    B, C, H, W = latent_shape # latent_shape: (n_samples * n_ens, num_variables, dx, dy)
-
-    z = torch.zeros((n_direct, B, C, H, W), device=device)
-    z[0] = torch.randn((B, C, H, W), device=device)
-    alpha = torch.tensor(alpha, device=device)
-
-    for t in range(1, n_direct):
-        noise = torch.randn((B, C, H, W), device=device)
-        z[t] = alpha * z[t - 1] + (1 - alpha**2).sqrt() * noise
-
-    z = z.transpose(0, 1).reshape(n_direct * B, C, H, W) # Transposing makes sure the order is preserved.
-
-    return z
 
 # The pooled lag-1 correlation of the inverted val latents, measured over all
 # 1200 windows by Analysis/utils.compute_scalar_alpha (raw, not centered):
@@ -324,18 +211,10 @@ def get_latents(latent_shape, n_direct, alpha=1.0, device='cpu'):
 ALPHA_CONST = 0.7133258747
 
 
-def _sha256(path, chunk=1 << 20):
-    h = hashlib.sha256()
-    with open(path, 'rb') as fh:
-        for blk in iter(lambda: fh.read(chunk), b''):
-            h.update(blk)
-    return h.hexdigest()
-
-
-def perform_forecasting(eval_traj_num=50, ens=20, alpha=ALPHA_CONST, n_micro=4,
-                        micro_batch=None, anchor=0, steps=100,
-                        model_path=SAVE_PATH, dirname='predict_constant_alpha',
-                        device=None, test_pl=False, resume=True):
+def perform_arci_forecasting(n_traj=50, ens=20, alpha=ALPHA_CONST, micro_ens=5,
+                             anchor=0, steps=100, model_path=SAVE_PATH,
+                             dirname='predict_constant_alpha', device=None,
+                             test_pl=False, resume=True):
     '''AR+continuous forecast of whole test trajectories with a constant-alpha
     latent chain, writing results and metrics as it goes.
 
@@ -350,14 +229,11 @@ def perform_forecasting(eval_traj_num=50, ens=20, alpha=ALPHA_CONST, n_micro=4,
     this restructure removes; the saved .npy files can be animated afterwards.
 
     Args:
-        eval_traj_num : test trajectories to forecast, from the start of the split
+        n_traj        : test trajectories to forecast, from the start of the split
         ens           : ensemble members per trajectory
         alpha         : lag-1 correlation of the latent chain (see ALPHA_CONST)
-        n_micro       : pieces to cut each sampler window into. A window is
-                        ens*24 rows; 480 rows OOMs on a 6 GB card, so ens=20
-                        needs 4 (120 rows, 2.2 GiB). Throughput is flat in
-                        batch size, so this costs nothing.
-        micro_batch   : absolute rows-per-call cap, overriding n_micro
+        micro_ens     : members per sampler call (see arci). Throughput is flat
+                        in batch size, so this costs nothing.
         anchor        : frame each forecast starts from. 0 means the whole
                         trajectory: 99 leads, re-anchoring every 24.
         test_pl       : 3-trajectory / ens-5 smoke run into a _smoketest
@@ -377,7 +253,7 @@ def perform_forecasting(eval_traj_num=50, ens=20, alpha=ALPHA_CONST, n_micro=4,
         meta.json                alpha, model hash, settings, timings
     '''
     if test_pl:
-        eval_traj_num, ens, dirname = 3, 5, dirname + '_smoketest'
+        n_traj, ens, dirname = 3, 5, dirname + '_smoketest'
 
     device   = device or torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     save_dir = DATA_PATH / dirname
@@ -385,12 +261,12 @@ def perform_forecasting(eval_traj_num=50, ens=20, alpha=ALPHA_CONST, n_micro=4,
 
     # limit= matters: SQGDataset loads eagerly, so asking for all 150 test
     # trajectories to forecast 50 of them would cost 330 MB for nothing.
-    ds      = SQGDataset(DATA_TEST, limit=eval_traj_num)
-    n_traj  = min(eval_traj_num, len(ds))
+    ds      = SQGDataset(DATA_TEST, limit=n_traj)
+    n_traj  = min(n_traj, len(ds))
     sampler = CondSampler(model_path=model_path, device=device, steps=steps)
 
     print(f'Forecasting {n_traj} trajectories from {DATA_TEST}')
-    print(f'  alpha={alpha!r} ens={ens} anchor={anchor} n_micro={n_micro} '
+    print(f'  alpha={alpha!r} ens={ens} anchor={anchor} micro_ens={micro_ens} '
           f'steps={steps} device={device}')
     print(f'  -> {save_dir}')
 
@@ -413,7 +289,7 @@ def perform_forecasting(eval_traj_num=50, ens=20, alpha=ALPHA_CONST, n_micro=4,
             raise SystemExit(
                 f'{save_dir} was written with different settings:\n'
                 + ''.join(f'  - {m}\n' for m in mismatch)
-                + 'Move the directory aside, or pass resume=False to overwrite it.'
+                + 'Move the directory aside, or pass --no-resume to overwrite it.'
             )
 
     acc, traj_ids = MetricAccumulator(), []
@@ -435,8 +311,7 @@ def perform_forecasting(eval_traj_num=50, ens=20, alpha=ALPHA_CONST, n_micro=4,
 
         traj, traj_id = ds[i]
         predicts, truth = arci(sampler, traj, anchor=anchor, ens=ens,
-                               alpha=alpha, device=device,
-                               n_micro=n_micro, micro_batch=micro_batch)
+                               alpha=alpha, device=device, micro_ens=micro_ens)
 
         np.save(save_dir / f'sample{i:02d}_predicts.npy', predicts.numpy())
         np.save(save_dir / f'sample{i:02d}_truth.npy',    truth.numpy())
@@ -468,8 +343,7 @@ def perform_forecasting(eval_traj_num=50, ens=20, alpha=ALPHA_CONST, n_micro=4,
         'ens':           ens,
         'anchor':        anchor,
         'steps':         steps,
-        'n_micro':       n_micro,
-        'micro_batch':   micro_batch,
+        'micro_ens':     micro_ens,
         'data_dir':      str(DATA_TEST),
         'traj_ids':      traj_ids,
         'elapsed_seconds': round(elapsed, 1),
@@ -487,14 +361,14 @@ def perform_forecasting(eval_traj_num=50, ens=20, alpha=ALPHA_CONST, n_micro=4,
     return save_dir
 
 
-# ── direct (non-ARCI) forecasting, one anchor per window, leads 1..24 ────────
-# Two noise arms on the SAME windows and the SAME innovation stream, differing
-# only in alpha. These are the two EXTREMES of the variance-preserving chain
-# z_t = a z_{t-1} + sqrt(1-a^2) eps_t:
+# ── continuous forecasting (no ARCI), one anchor per window, leads 1..24 ─────
+# The constant arms run on the SAME windows and the SAME innovation stream,
+# differing only in alpha. 0 and 1 are the two EXTREMES of the
+# variance-preserving chain z_t = a z_{t-1} + sqrt(1-a^2) eps_t:
 #     uncorrelated   alpha = 0.0   z_t = eps_t    an independent latent per lead
 #     fixed          alpha = 1.0   z_t = z_{t-1}  the SAME latent at every lead
 # At alpha=1 the sqrt(1-a^2) factor is exactly 0, so the innovations are still
-# DRAWN and then discarded. That is what keeps the two arms paired: both consume
+# DRAWN and then discarded. That is what keeps the arms paired: both consume
 # the RNG identically, so z_1 is bit-identical and only the chain differs.
 # Nothing is chained in the PHYSICAL state: every lead is its own map
 # Phi(x0, tau) from the same anchor, which is what "no arci" means here.
@@ -538,18 +412,18 @@ class TDiffAccumulator:
 def _window_seed(seed, traj_id, anchor):
     """Deterministic per-window torch seed.
 
-    Seeding per window, not once per run, is what makes the two noise arms a
-    PAIRED comparison: get_latents draws z[0] and then one innovation per lead
-    from the global RNG, so re-seeding identically before each call gives both
-    arms bit-identical draws and leaves alpha as the only difference. It also
-    makes a resumed run reproduce the windows it already has.
+    Seeding per window, not once per run, is what makes the noise arms a
+    PAIRED comparison: get_latent_chain draws z[:, 0] and then one innovation
+    per lead from the global RNG, so re-seeding identically before each call
+    gives every arm bit-identical draws and leaves the chain as the only
+    difference. It also makes a resumed run reproduce the windows it already has.
     """
     return (int(seed) * 1_000_003 + int(traj_id) * 1009 + int(anchor)) % (2**31 - 1)
 
 
-def perform_direct_forecasting(
+def perform_continuous_forecasting(
     split='test', n_traj=50, anchors_per_traj=1, ens=10, alpha=0.0,
-    n_lead=24, steps=100, micro_ens=5, seed=0, model_path=SAVE_PATH,
+    n_lead=MAX_LEAD, steps=100, micro_ens=5, seed=0, model_path=SAVE_PATH,
     dirname=None, device=None, resume=True,
     latent_fn=None, latent_meta=None, plot=True,
     metrics=True, tdiff=False,
@@ -565,7 +439,7 @@ def perform_direct_forecasting(
                            trajectory and shares no frames. Anchors come from
                            generate_invert_data.choose_anchors, so they are
                            nested in k and keyed on (seed, traj_id) only --
-                           both arms therefore draw the SAME windows, and
+                           every arm therefore draws the SAME windows, and
                            raising either count only costs the new windows.
         ens              : ensemble members. 10 members x 24 leads = 240 rows;
                            at 0.0144 GiB/row that is 4.2 GiB in one call, which
@@ -586,8 +460,8 @@ def perform_direct_forecasting(
                                latent_fn(x0, ens, n_lead, device) -> (ens,L,C,H,W)
                            called AFTER the per-window seed is set, so any latent
                            source inherits the pairing. `alpha` is then ignored
-                           and recorded as null. See ou_forecast.py for the
-                           fitted time-varying OU arms.
+                           and recorded as null. See Condition_model.latents for
+                           the fitted time-varying OU arms.
         latent_meta      : dict describing latent_fn, written to meta.json and
                            checked on resume the way alpha is.
         metrics          : compute rmse / crps / ssr into metrics.npz.
@@ -649,10 +523,9 @@ def perform_direct_forecasting(
                              + 'Move it aside, or pass --no-resume.')
 
     # Windows but no meta.json: the folder is from a run that was stopped before
-    # it could write one (perform_direct_forecasting writes meta at the END), so
-    # the guard above had nothing to compare. Say so rather than adopting them
-    # silently -- the meta written this time will claim THIS run's alpha for all
-    # of them.
+    # it could write one (this function writes meta at the END), so the guard
+    # above had nothing to compare. Say so rather than adopting them silently --
+    # the meta written this time will claim THIS run's alpha for all of them.
     n_on_disk = len(list(save_dir.glob('*_predicts.npy')))
     if resume and n_on_disk and not prev.exists():
         print(f'  NOTE: {save_dir} holds {n_on_disk} windows but no meta.json '
@@ -711,19 +584,16 @@ def perform_direct_forecasting(
         # on micro_ens. Seeded per window -> identical across every arm.
         torch.manual_seed(_window_seed(seed, tid, a))
         if latent_fn is None:
-            z = get_latents((ens, C, H, W), n_lead, alpha=alpha_val, device=device)
-            z = z.reshape(ens, n_lead, C, H, W)
+            z = get_latent_chain(ens, n_lead, (C, H, W), alpha=alpha_val, device=device)
         else:
             z = latent_fn(x0, ens, n_lead, device)
             assert z.shape == (ens, n_lead, C, H, W), \
                 f'latent_fn returned {tuple(z.shape)}, want {(ens, n_lead, C, H, W)}'
 
-        parts = []
-        for s in range(0, ens, micro_ens):
-            chunk = z[s:s + micro_ens]                   # (m,L,C,H,W)
-            parts.append(just_forecasting(
-                chunk.unsqueeze(0), x0, sampler).squeeze(0))   # (m,L,C,H,W)
-        pred = torch.cat(parts, dim=0).transpose(0, 1).contiguous()   # (L,ens,C,H,W)
+        # The lead label here has always been k / n_lead, hence max_lead=n_lead.
+        pred = forecasting(sampler, z, x0, max_lead=n_lead,
+                           micro_batch=micro_ens * n_lead)
+        pred = pred.transpose(0, 1).contiguous()                  # (L,ens,C,H,W)
 
         np.save(pred_path,  pred.numpy())
         np.save(truth_path, truth.numpy())
@@ -731,7 +601,7 @@ def perform_direct_forecasting(
             acc.add(pred, truth)
         if tdiff:
             tacc.add(pred, truth)
-        del z, parts, pred
+        del z, pred
 
     written = []
     if metrics:
@@ -791,47 +661,122 @@ def perform_direct_forecasting(
     return save_dir
 
 
-if __name__ == '__main__':
-    import argparse
+# --latent values that name a constant alpha; any other number is used as is
+LATENT_ALPHA = {'0': 0.0, '1': 1.0, 'constant': ALPHA_CONST}
+OU_LATENTS = ('ou_no_x0', 'ou_x0')          # the keys of Condition_model.latents.ARMS
 
+
+def main():
     p = argparse.ArgumentParser(
-        description='AR+continuous forecasting over the test split, with a '
-                    'constant-alpha latent chain.',
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    p.add_argument('--eval-traj-num', type=int, default=50,
-                   help='test trajectories to forecast')
-    p.add_argument('--ens', type=int, default=20,
-                   help='ensemble members per trajectory')
-    p.add_argument('--alpha', type=float, default=ALPHA_CONST,
-                   help='lag-1 correlation of the latent chain; the default is '
-                        'the value measured on the inverted val latents')
-    p.add_argument('--anchor', type=int, default=0,
-                   help='frame each forecast starts from; 0 = whole trajectory')
-    p.add_argument('--n-micro', type=int, default=4,
-                   help='split each sampler window into this many calls. A window '
-                        'is ens*24 rows and 480 rows OOMs on a 6 GB card, so '
-                        'ens=20 needs 4 (120 rows, 2.2 GiB).')
-    p.add_argument('--micro-batch', type=int, default=None,
-                   help='absolute rows-per-call cap, overriding --n-micro')
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--mode', required=True, choices=['continuous', 'arci'],
+                   help='continuous: leads 1..n-lead from one anchor. '
+                        'arci: whole trajectory, re-anchoring every 24 leads.')
+    p.add_argument('--latent', required=True,
+                   help=f'0 (uncorrelated) | 1 (fixed) | constant ({ALPHA_CONST}) '
+                        f'| {" | ".join(OU_LATENTS)}')
+    # both modes
+    p.add_argument('--n-traj', type=int, default=50,
+                   help='test trajectories (arci) / trajectories, windows = '
+                        'n-traj * anchors (continuous)')
+    p.add_argument('--ens', type=int, default=None,
+                   help='ensemble members (default: 20 arci, 10 continuous)')
     p.add_argument('--steps', type=int, default=100,
                    help='Euler steps per sample; must match the inversion')
-    p.add_argument('--dirname', default='predict_constant_alpha',
-                   help='output directory under data/')
-    p.add_argument('--test-pl', action='store_true',
-                   help='3-trajectory / ens-5 smoke run into a _smoketest dir')
+    p.add_argument('--micro-ens', type=int, default=5,
+                   help='members per forward call. 5 -> 120 rows -> 2.2 GiB; '
+                        'a full ens=10 window is 240 rows -> 4.2 GiB on a 6 GB card.')
+    p.add_argument('--dirname', default=None,
+                   help='output directory. arci: under data/ (default '
+                        'predict_constant_alpha). continuous: under '
+                        'data/forecasting/ (default by latent: uncorrelated_noise '
+                        '/ fixed_noise / correlated_noise / the OU arm name)')
     p.add_argument('--no-resume', action='store_true',
-                   help='recompute trajectories even if their files exist')
+                   help='recompute even if the output files exist')
+    # continuous only
+    p.add_argument('--split', default='test', choices=['train', 'val', 'test'],
+                   help='[continuous] alpha was measured on val, so test keeps '
+                        'this held out')
+    p.add_argument('--anchors', type=int, default=1,
+                   help='[continuous] anchors per trajectory. 1 = every window '
+                        'from a different trajectory, sharing no frames.')
+    p.add_argument('--n-lead', type=int, default=MAX_LEAD, help='[continuous] leads 1..n-lead')
+    p.add_argument('--seed', type=int, default=0, help='[continuous] per-window seed base')
+    p.add_argument('--tdiff', action='store_true',
+                   help='[continuous] also write temporal_difference.npz, '
+                        'mean |x_k - x_k-1| per lag (Analysis/utils.temporal_difference)')
+    p.add_argument('--no-metrics', action='store_true',
+                   help='[continuous] skip rmse / crps / ssr. With --tdiff on an '
+                        'arm whose windows are all on disk this is a cheap '
+                        'read-only pass that adds the temporal difference.')
+    # arci only
+    p.add_argument('--anchor', type=int, default=0,
+                   help='[arci] frame each forecast starts from; 0 = whole trajectory')
+    p.add_argument('--test-pl', action='store_true',
+                   help='[arci] 3-trajectory / ens-5 smoke run into a _smoketest dir')
     a = p.parse_args()
 
-    perform_forecasting(
-        eval_traj_num = a.eval_traj_num,
-        ens           = a.ens,
-        alpha         = a.alpha,
-        anchor        = a.anchor,
-        n_micro       = a.n_micro,
-        micro_batch   = a.micro_batch,
-        steps         = a.steps,
-        dirname       = a.dirname,
-        test_pl       = a.test_pl,
-        resume        = not a.no_resume,
+    alpha = None
+    if a.latent not in OU_LATENTS:
+        alpha = LATENT_ALPHA[a.latent] if a.latent in LATENT_ALPHA else float(a.latent)
+
+    if a.mode == 'arci':
+        perform_arci_forecasting(
+            n_traj    = a.n_traj,
+            ens       = a.ens or 20,
+            alpha     = alpha,
+            micro_ens = a.micro_ens,
+            anchor    = a.anchor,
+            steps     = a.steps,
+            dirname   = a.dirname or 'predict_constant_alpha',
+            test_pl   = a.test_pl,
+            resume    = not a.no_resume,
+        )
+        return
+
+    common = dict(
+        split            = a.split,
+        n_traj           = a.n_traj,
+        anchors_per_traj = a.anchors,
+        ens              = a.ens or 10,
+        n_lead           = a.n_lead,
+        steps            = a.steps,
+        micro_ens        = a.micro_ens,
+        seed             = a.seed,
+        resume           = not a.no_resume,
+        metrics          = not a.no_metrics,
+        tdiff            = a.tdiff,
     )
+
+    if a.latent not in OU_LATENTS:
+        perform_continuous_forecasting(alpha=alpha, dirname=a.dirname, **common)
+        return
+
+    # An OU arm: the fitted model drives the latent chain.
+    from .latents import ARMS, load_arm, make_latent_fn, report_alpha, ANALYSIS
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    spec  = ARMS[a.latent]
+    model = load_arm(a.latent, device)
+    report_alpha(model, spec['needs_x0'], a.n_lead, device)
+
+    perform_continuous_forecasting(
+        dirname     = a.dirname or a.latent,
+        device      = device,
+        latent_fn   = make_latent_fn(model, spec['needs_x0']),
+        latent_meta = {
+            'kind':     a.latent,
+            'model':    str(spec['ckpt'].relative_to(ANALYSIS.parent)),
+            'sha256':   _sha256(spec['ckpt']),
+            'class':    type(model).__name__,
+            'fit_data': 'data/invert/from_val (Euler latents, val split)',
+            'note':     spec['note'],
+            'val_nll':  spec['val_nll'],
+        },
+        **common,
+    )
+
+
+if __name__ == '__main__':
+    main()

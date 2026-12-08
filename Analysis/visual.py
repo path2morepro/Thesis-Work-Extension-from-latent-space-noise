@@ -1,13 +1,9 @@
-import sys
 from pathlib import Path
 import numpy as np
-import torch
 import matplotlib.pyplot as plt
 from natsort import natsorted
 from utils import *  
 import Condition_model.utils as cmu   
-from Condition_model.utils import (compute_rmse, compute_crps, compute_ssr,
-                                   compute_metrics, plot_metrics, print_metrics, MetricAccumulator)
 
 data_path = ROOT.parent / 'data'
 figure_path = ROOT / 'Result'
@@ -21,8 +17,10 @@ truth = np.stack([np.load(f, mmap_mode='r') for f in truth_files]).astype(np.flo
 preds24 = preds[:, :24, ...]
 truth24 = truth[:, :24, ...]
 
-results = [(torch.from_numpy(preds24[i]), torch.from_numpy(truth24[i])) for i in range(len(preds24))]
-metrics = cmu.compute_metrics(results)
+acc = cmu.MetricAccumulator()
+for i in range(len(preds24)):
+    acc.add(preds24[i], truth24[i])
+metrics = acc.finalize()
 cmu.plot_metrics(metrics, figure_path / 'metrics24h.png')
 
 # 2. SQG data and latent space data visualization

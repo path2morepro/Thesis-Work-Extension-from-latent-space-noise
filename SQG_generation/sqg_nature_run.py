@@ -3,12 +3,13 @@
 Each trajectory is fully independent, so they are farmed out to worker
 processes. Physics is unchanged from the original serial version.
 
-Run (from anywhere):
-    python SQG_generation/sqg_nature_run.py                 # all 800, 8 workers
-    python SQG_generation/sqg_nature_run.py --workers 4
-    python SQG_generation/sqg_nature_run.py --start 0 --count 10   # a small test batch
+Run through the split table in generate_sqg.sh:
+    ./generate_sqg.sh --split train|val|test
+or directly, e.g. a small test batch:
+    python SQG_generation/sqg_nature_run.py --out-dir /tmp/sqg --first-id 1350 --count 2
 """
 import argparse
+import functools
 import multiprocessing as mp
 import os
 import sys
@@ -18,15 +19,8 @@ from pathlib import Path
 import numpy as np
 from tqdm import tqdm
 
-# Resolve paths from the file, not the cwd, so the script can be launched from
-# anywhere (the old relative 'data/test' broke with a misleading EACCES).
-HERE         = Path(__file__).resolve().parent
-PROJECT_ROOT = HERE.parent
-OUT_DIR      = PROJECT_ROOT / 'data' / 'test'
+HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))          # so `import sqgturb` works
-
-ID_OFFSET  = 700        # first trajectory id
-N_VERSIONS = 800        # ids 700 .. 1499
 
 # ── model parameters ──────────────────────────────────────────────────────
 # "dt" is tied to "N" by the CFL condition — dt must shrink if N grows, or the
@@ -70,11 +64,11 @@ tmin           = 300. * 86400.     # spin-up before the first saved frame
 tmax           = tmin + (nframes - 1) * outputinterval
 
 
-def run_one(version):
-    """Integrate one trajectory and write <id>.nc + <id>.npy. Returns a status str.
+def run_one(traj_id, out_dir):
+    """Integrate one trajectory and write <id>.nc + <id>.npy into out_dir. Returns a status str.
 
     Parallel-safety notes:
-      * seeded per `version`, so every worker gets a DIFFERENT but reproducible
+      * seeded per trajectory, so every worker gets a DIFFERENT but reproducible
         initial condition. Without this, forked workers would share the parent's
         RNG state and could emit identical trajectories.
       * heavy libs are imported inside the worker (HDF5/pyfftw dislike fork).
@@ -84,8 +78,7 @@ def run_one(version):
     from netCDF4 import Dataset
     from sqgturb import SQG, irfft2
 
-    traj_id  = version + ID_OFFSET
-    savedata = OUT_DIR / f'sqg_N{N}_{hrs}hrly_{traj_id}'
+    savedata = Path(out_dir) / f'sqg_N{N}_{hrs}hrly_{traj_id}'
     npy_path = savedata.with_suffix('.npy')
 
     # .npy is written last, so its presence means this trajectory finished.
@@ -93,7 +86,10 @@ def run_one(version):
     if npy_path.exists():
         return f'{traj_id}: skipped (exists)'
 
-    rng = np.random.default_rng(version)
+    # Seed = traj_id - 700: the version index of the old 800-trajectory run
+    # (ids 700..1499), kept as it was until the seed scheme is decided.
+    # Ids below 700 give a negative seed, which default_rng rejects.
+    rng = np.random.default_rng(traj_id - 700)
 
     pv = rng.normal(0, 100., size=(2, N, N)).astype(float)
 
@@ -169,12 +165,14 @@ def run_one(version):
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--out-dir', type=Path, required=True,
+                   help='directory the trajectories are written to')
+    p.add_argument('--first-id', type=int, required=True,
+                   help='id of the first trajectory')
+    p.add_argument('--count', type=int, required=True,
+                   help='how many trajectories to generate (ids first-id .. first-id+count-1)')
     p.add_argument('--workers', type=int, default=8,
                    help='parallel processes (default 8 = physical cores)')
-    p.add_argument('--start', type=int, default=0,
-                   help='first version index (id = index + %d)' % ID_OFFSET)
-    p.add_argument('--count', type=int, default=N_VERSIONS,
-                   help='how many trajectories to generate')
     args = p.parse_args()
 
     # One thread per worker: the processes already use every core, so letting
@@ -183,31 +181,31 @@ def main():
     for var in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
         os.environ.setdefault(var, '1')
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    versions = list(range(args.start, min(args.start + args.count, N_VERSIONS)))
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    traj_ids = list(range(args.first_id, args.first_id + args.count))
+    job = functools.partial(run_one, out_dir=args.out_dir)
 
-    print(f'{len(versions)} trajectories -> ids '
-          f'{versions[0] + ID_OFFSET}..{versions[-1] + ID_OFFSET}')
-    print(f'output   : {OUT_DIR}')
+    print(f'{len(traj_ids)} trajectories -> ids {traj_ids[0]}..{traj_ids[-1]}')
+    print(f'output   : {args.out_dir}')
     print(f'workers  : {args.workers}')
     print(f'per traj : {nframes} frames, {outputinterval / 3600.:g} h apart, '
           f'after {tmin / 86400.:g} d spin-up')
 
     t0 = time.perf_counter()
     if args.workers == 1:
-        for v in tqdm(versions):
-            run_one(v)
+        for i in tqdm(traj_ids):
+            job(i)
     else:
         # 'spawn' gives each worker a clean interpreter: HDF5 and pyfftw are not
         # reliably fork-safe, and fork would also clone the parent's RNG state.
         ctx = mp.get_context('spawn')
         with ctx.Pool(processes=args.workers) as pool:
-            for _ in tqdm(pool.imap_unordered(run_one, versions),
-                          total=len(versions)):
+            for _ in tqdm(pool.imap_unordered(job, traj_ids),
+                          total=len(traj_ids)):
                 pass
     dt_total = time.perf_counter() - t0
     print(f'done in {dt_total / 3600:.2f} h '
-          f'({dt_total / max(len(versions), 1):.1f} s per trajectory)')
+          f'({dt_total / max(len(traj_ids), 1):.1f} s per trajectory)')
 
 
 if __name__ == '__main__':

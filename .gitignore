@@ -12,9 +12,6 @@ report/
 
 logs/
 archive/
-.run_all.lock
 *.md
-*.sh
-ou_forecast.py
 
 *.npy

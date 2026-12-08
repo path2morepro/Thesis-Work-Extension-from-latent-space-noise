@@ -1,5 +1,3 @@
-NORM_STD  = 2660
-
 from collections import OrderedDict
 from pathlib import Path
 import re
@@ -10,6 +8,8 @@ from numpy.lib import format as npformat
 from torch.utils.data import Dataset
 from natsort import natsorted
 
+from .config import NORM_STD, MAX_LEAD
+
 
 # Open memmaps held per process. Each one costs exactly one file descriptor,
 # and a systemd user session starts with a soft limit of 1024 (hard 524288).
@@ -17,19 +17,6 @@ from natsort import natsorted
 # of them and epoch 1 died with "[Errno 24] Too many open files" at batch 119.
 # Reopening is cheap -- np.load(mmap_mode='r') only reads the ~100-byte header.
 MAX_OPEN_MEMMAPS = 128
-
-
-THIS_DIR     = Path(__file__).resolve().parent
-PROJECT_ROOT = THIS_DIR.parent
-DATA_PATH = PROJECT_ROOT / "data"
-
-# The split IS the directory — there is no in-folder split any more.
-# Trajectory ids are global and never overlap between folders:
-DATA_TRAIN = DATA_PATH / "train"      # 1200 files, ids    0..1199
-DATA_VAL   = DATA_PATH / "val"        #  150 files, ids 1200..1349
-DATA_TEST  = DATA_PATH / "test"       #  150 files, ids 1350..1499
-
-DATA_test = DATA_TEST    # old spelling, still imported by forecasting.py etc.
 
 
 def _npy_n_frames(path):
@@ -74,7 +61,7 @@ class SQGLeadTimeDataset(Dataset):
     top of each epoch; __init__ calls set_epoch(0) so the dataset works at once..
     """
 
-    def __init__(self, data_dir, anchors_per_file=10, max_lead=24,
+    def __init__(self, data_dir, anchors_per_file=10, max_lead=MAX_LEAD,
                  std=NORM_STD, seed=42):
         """
         Args:

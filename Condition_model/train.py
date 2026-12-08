@@ -1,6 +1,4 @@
 import csv
-import sys
-from pathlib import Path
 
 import matplotlib
 matplotlib.use('Agg')          # headless: save figures instead of showing them
@@ -10,8 +8,9 @@ import torch.optim as optim
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from .diffusion_networks import SongUNet
-from .dataset import SQGLeadTimeDataset, DATA_TRAIN, DATA_VAL
+from .config import (DATA_TRAIN, DATA_VAL, NORM_STD, MAX_LEAD, FILTERS,
+                     SAVE_PATH, LAST_PATH, LOG_PATH, PLOT_PATH, build_model)
+from .dataset import SQGLeadTimeDataset
 from .loss import flow_matching_loss
 import argparse
 
@@ -34,10 +33,10 @@ Key changes from original:
 # Config
 # ============================================================================
 
-# ── data ──────────────────────────────────────────────────────────────────
-DATA_STD       = 2660.0
-MAX_LEAD       = 24          # direct leads: 1..24 (lead 0 is not trained)
+# Paths, NORM_STD, MAX_LEAD and the model architecture (build_model) live in
+# config.py, shared with forecasting and inversion.
 
+# ── data ──────────────────────────────────────────────────────────────────
 # Anchors drawn per trajectory per epoch. Epoch size is
 #   n_files * anchors_per_file * MAX_LEAD
 # so these two numbers set how long an epoch is:
@@ -55,12 +54,6 @@ MAX_LEAD       = 24          # direct leads: 1..24 (lead 0 is not trained)
 TRAIN_ANCHORS  = 4
 VAL_ANCHORS    = 1
 
-# ── model ─────────────────────────────────────────────────────────────────
-IMG_CHANNELS   = 2
-IMG_RESOLUTION = 64
-FILTERS        = 32        
-LABEL_DROPOUT  = 0.0         # CFG not used — must be 0.0
-
 # ── training ──────────────────────────────────────────────────────────────
 BATCH_SIZE   = 32           # 3432 MiB peak on a 6 GB card; see USE_COMPILE
 NUM_EPOCHS   = 300
@@ -72,17 +65,7 @@ USE_COMPILE = True
 USE_AMP     = True          # Automatic Mixed Precision
 
 # ── misc ──────────────────────────────────────────────────────────────────
-# Path management: 
-# all the model path should import from here
-ROOT = Path(__file__).resolve().parent.parent
-
-SAVE_PATH = ROOT / 'models' / 'randomAnchor_n_24pred_formal_v2.pth'
-LOG_PATH  = ROOT / 'models' / 'randomAnchor_n_24pred_formal_v2_training_log.csv'
-PLOT_PATH = ROOT / 'models' / 'randomAnchor_n_24pred_formal_v2_loss_curves.png'
-OVERWRITE = False
-
-# Used to resume the training from interruption
-LAST_PATH = ROOT / 'models' / 'randomAnchor_n_24pred_formal_v2_last.pth'
+OVERWRITE = False           # refuse to overwrite an existing SAVE_PATH
 
 
 # ============================================================================
@@ -103,11 +86,11 @@ def build_datasets():
     """
     train_dataset = SQGLeadTimeDataset(
         DATA_TRAIN, anchors_per_file=TRAIN_ANCHORS,
-        max_lead=MAX_LEAD, std=DATA_STD,
+        max_lead=MAX_LEAD, std=NORM_STD,
     )
     val_dataset = SQGLeadTimeDataset(
         DATA_VAL, anchors_per_file=VAL_ANCHORS,
-        max_lead=MAX_LEAD, std=DATA_STD,
+        max_lead=MAX_LEAD, std=NORM_STD,
     )
 
     train_loader = DataLoader(
@@ -123,31 +106,6 @@ def build_datasets():
     print(f'Pairs     — train: {len(train_dataset):,}, val: {len(val_dataset):,}')
     return train_loader, val_loader
 
-
-def build_model(device):
-    """
-    SongUNet with in_channels=4: [z_s (2ch)] cat [x_t (2ch)].
-    time_emb=1 enables the lead-time positional embedding (map_time).
-    label_dropout=0.0: no CFG dropout.
-    """
-    model = SongUNet(
-        img_resolution     = IMG_RESOLUTION,
-        in_channels        = IMG_CHANNELS * 2,  # 2 (z_s) + 2 (x_t conditioning)
-        out_channels       = IMG_CHANNELS,
-        embedding_type     = 'positional',
-        encoder_type       = 'residual',
-        decoder_type       = 'standard',
-        channel_mult_noise = 2,
-        resample_filter    = [1, 3, 3, 1],
-        model_channels     = FILTERS,
-        channel_mult       = [2, 2, 2],
-        attn_resolutions   = [32],
-        label_dropout      = LABEL_DROPOUT,     # 0.0 — no CFG
-        time_emb           = 1,                 # must be 1 for lead-time conditioning
-    ).to(device)
-
-    print(f'Parameters: {sum(p.numel() for p in model.parameters()):,}')
-    return model
 
 # ============================================================================
 # Training
@@ -226,9 +184,10 @@ def train(resume=False):
     # `raw_model` must stay in scope. torch.compile returns a wrapper whose
     # state_dict prefixes every key with '_orig_mod.', and samplers.py loads
     # strictly -- saving the wrapper would write a checkpoint that nothing
-    # downstream (arci, generate_invert_data, round_trip) can read, and the
+    # downstream (forecasting, generate_invert_data) can read, and the
     # failure would only surface after the whole run finished.
     raw_model = build_model(device)
+    print(f'Parameters: {sum(p.numel() for p in raw_model.parameters()):,}')
     model     = torch.compile(raw_model) if USE_COMPILE else raw_model
     if USE_COMPILE:
         print('torch.compile enabled — expect ~200 s of warmup before epoch 1')

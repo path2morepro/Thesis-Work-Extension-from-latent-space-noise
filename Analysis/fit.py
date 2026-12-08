@@ -240,21 +240,10 @@ def sigma_c2_mle(batch, model):
 
 
 def c2_mle(batch, model):
-    """Learn c2 only: z is treated as unit variance, so only alpha = exp(-c2/2) is fitted."""
+    """Learn c2 only: z is treated as unit variance, so only alpha = exp(-c2/2) is fitted.
+    Serves both models: TimeVaryingOU gets x0=None and ignores it, X0ConditionedOU uses it."""
     lead, z_prev, z_next, x0 = batch
     c2 = model(lead, x0)                            # c^2 on interval [k-1, k], broadcasts to (b, K, C, H, W)
-    alpha = torch.exp(-0.5 * c2)                    # dt = 1 h
-    one_m_a2 = -torch.expm1(-c2)                    # 1 - alpha^2
-    loss = 0.5 * (torch.log(one_m_a2) + (z_next - alpha * z_prev)**2 / one_m_a2)
-    return loss.mean(), loss.numel()
-
-def c2_mle_without_x0(batch, model):
-    """
-    Learn c2 only: z is treated as unit variance, so only alpha = exp(-c2/2) is fitted.
-    also I need to add the reference line indicating MLE of constant OU
-    """
-    lead, z_prev, z_next, _ = batch
-    c2 = model(lead)                            # c^2 on interval [k-1, k], broadcasts to (b, K, C, H, W)
     alpha = torch.exp(-0.5 * c2)                    # dt = 1 h
     one_m_a2 = -torch.expm1(-c2)                    # 1 - alpha^2
     loss = 0.5 * (torch.log(one_m_a2) + (z_next - alpha * z_prev)**2 / one_m_a2)
@@ -263,7 +252,7 @@ def c2_mle_without_x0(batch, model):
 
 def constant_ou_nll(ds, alpha_ref=ALPHA_CONST):
     """Reference line: NLL per loss term of a constant OU (alpha = lag-1 correlation, nothing trained).
-    Same loss as c2_mle / c2_mle_without_x0, so it is only comparable to those two."""
+    Same loss as c2_mle, so it is only comparable to that one."""
     oma2_ref = 1 - alpha_ref**2
     total_ref = 0.0
     with torch.no_grad():

@@ -1,41 +1,53 @@
 #!/usr/bin/env bash
 #
-# forecasting.sh — direct forecasting, four latent arms, detached.
+# forecasting.sh — every forecast, through one entry point, detached.
 #
-#   ./forecasting.sh start          launch (returns immediately)
+#   ./forecasting.sh start                          run every arm in DF_ARMS
+#   ./forecasting.sh start --mode M --latent L      run only the matching arm(s)
 #   ./forecasting.sh status         which arm, how far, ETA
 #   ./forecasting.sh follow         tail the live log (Ctrl-C is safe)
 #   ./forecasting.sh stop           kill the run
 #   ./forecasting.sh notify-test    send a test notification
 #
-# Leads 1..24 from one anchor per window, no ARCI, ens=10, Euler 100 steps,
-# 50 windows per arm, test split. Every arm differs ONLY in the latent chain
+# Every arm is one call of the single entry point
+#     python -m Condition_model.forecasting --mode M --latent L
+# and the arms are listed in DF_ARMS below as name:mode:latent, run in order.
+# Either flag of `start` may be given alone (--mode arci runs every arci arm).
+#
+# --mode continuous — leads 1..24 from one anchor per window, no ARCI, ens=10,
+# Euler 100 steps, 50 windows per arm, test split. These arms differ ONLY in
+# the latent chain
 #     z_k = a_k z_{k-1} + sqrt(1 - a_k^2) eps_k
-# and they run in this order:
-#
-# STEP ONE — constant a, the two extremes:
-#   uncorrelated_noise   a = 0   z_k = eps_k      a fresh latent each lead
-#   fixed_noise          a = 1   z_k = z_{k-1}    one latent, every lead
+#   uncorrelated_noise   --latent 0          a = 0   z_k = eps_k    a fresh latent each lead
+#   fixed_noise          --latent 1          a = 1   z_k = z_{k-1}  one latent, every lead
+#   ou_no_x0             --latent ou_no_x0   a_k = exp(-c2_k / 2), c2(lead, ch, y)
+#                                            Analysis/Models/c2_euler_withoutx0.pt
+#   ou_x0                --latent ou_x0      a_k = exp(-c2_k / 2), c2(lead, ch, y, x0)
+#                                            Analysis/Models/c2_euler.pt, val nll 0.0115
 # At a=1 the sqrt(1-a^2) factor is exactly 0, so the innovations are still
-# drawn and then discarded -- which is what keeps the arms paired.
+# drawn and then discarded -- which is what keeps the arms paired. The OU
+# models (Analysis/fit.py, c2 only) were fitted on the Euler latents of
+# data/invert/from_val. Box-mean a_k is the same for both (0.79 -> 0.74); what
+# x0 buys is the spatial pattern. The OU arms write temporal_difference.npz
+# and meta.json only -- no metrics, no plots.
 #
-# STEP TWO — a_k = exp(-c2_k / 2) from a fitted time-varying OU model
-# (Analysis/fit.py, c2 only, fitted on the Euler latents of data/invert/from_val):
-#   ou_no_x0   time_varyingOU_withoutx0.pt   c2(lead, ch, y)       val nll 0.0870
-#   ou_x0      c2_euler.pt                   c2(lead, ch, y, x0)   val nll 0.0115
-# Box-mean a_k is the same for both (0.79 -> 0.74); what x0 buys is the spatial
-# pattern (per-pixel a spans 0.35..0.92 against 0.767..0.774). These two write
-# metrics.npz and meta.json only -- no plots.
-#
-# All four arms run on the SAME windows (choose_anchors is keyed on
+# All continuous arms run on the SAME windows (choose_anchors is keyed on
 # (seed, traj_id), never on the chain) with the SAME innovation stream (the
 # torch seed is derived per window), so lead 1 is bit-identical across arms and
 # everything downstream differs by the latent correlation and nothing else.
 # Nothing is chained in the physical state: each lead is its own map
 # Phi(x0, tau) from the same anchor.
 #
-# An arm whose windows are all on disk is SKIPPED, so starting again to add an
-# arm does not rewrite a finished arm's metrics or meta.
+# --mode arci — whole 100-frame test trajectories from frame 0, 99 leads,
+# re-anchoring on its own forecast every 24, ens=20, 50 trajectories, one
+# constant-alpha chain over the whole rollout:
+#   predict_constant_alpha   --latent constant   a = 0.7133258747, the measured lag-1
+# It writes data/<name>/ (NOT under data/forecasting/), sample{NN}_*.npy,
+# metrics.npz and metrics.png -- no temporal difference.
+#
+# An arm whose output is complete is SKIPPED (continuous: all windows plus
+# temporal_difference.npz; arci: all trajectories plus metrics.npz), so
+# starting again to add an arm does not rewrite a finished arm's metrics or meta.
 #
 # Detached via setsid: closing the terminal, logging out or dropping an SSH
 # connection does not signal it. Only ./forecasting.sh stop, a reboot, or the
@@ -63,11 +75,18 @@ if [[ -z "$PY" || ! -x "$PY" ]]; then
 fi
 
 # ── CONFIG ────────────────────────────────────────────────────────────────
-# Step one. Each arm is "dirname:alpha", under data/forecasting/.
-DF_ARMS=${DF_ARMS:-"uncorrelated_noise:0 fixed_noise:1"}
-# Step two. Each arm is an --arm key of Condition_model.ou_forecast, which names
-# both the fitted model and the output folder. Empty runs step one only.
-DF_OU_ARMS=${DF_OU_ARMS:-"ou_no_x0 ou_x0"}
+# Every arm is "name:mode:latent", run in this order. name is the output
+# folder: data/forecasting/<name> for continuous, data/<name> for arci.
+DF_ARMS=${DF_ARMS:-"\
+uncorrelated_noise:continuous:0 \
+fixed_noise:continuous:1 \
+ou_no_x0:continuous:ou_no_x0 \
+ou_x0:continuous:ou_x0 \
+predict_constant_alpha:arci:constant"}
+# Only the arms matching both run; empty matches everything. Set by
+# `./forecasting.sh start --mode M --latent L`, which passes them to the job.
+DF_MODE=${DF_MODE:-}
+DF_LATENT=${DF_LATENT:-}
 # Arms to recompute from scratch even though their windows are already on disk,
 # as a space-separated list of names. The arm's windows and metric files are
 # DELETED and regenerated -- same windows, same seeds, same innovations, since
@@ -75,27 +94,41 @@ DF_OU_ARMS=${DF_OU_ARMS:-"ou_no_x0 ou_x0"}
 # replace that arm's output. Its old meta.json and curve are copied into the
 # run's log directory first. Everything else still resumes.
 DF_FORCE=${DF_FORCE:-}
+DF_TRAJ=${DF_TRAJ:-50}        # continuous: windows per arm = DF_TRAJ * DF_ANCHORS
+                              # arci: test trajectories per arm
+DF_STEPS=${DF_STEPS:-100}     # Euler
+# continuous only
 DF_SPLIT=${DF_SPLIT:-test}    # the chains were fitted on val, so test is held out
-DF_TRAJ=${DF_TRAJ:-50}        # windows per arm = DF_TRAJ * DF_ANCHORS
 DF_ANCHORS=${DF_ANCHORS:-1}   # 1 = every window from a different trajectory
 DF_ENS=${DF_ENS:-10}
 DF_LEADS=${DF_LEADS:-24}
-DF_STEPS=${DF_STEPS:-100}     # Euler
 DF_SEED=${DF_SEED:-0}
-# A window is ENS*LEADS rows at ~0.0144 GiB/row: 10*24 = 240 rows = 4.2 GiB in
-# one call, which fits a 6 GB card with nothing spare. 5 members per call is
-# 120 rows = 2.2 GiB. Members are independent given the latents, and the full
-# ensemble is drawn BEFORE slicing, so this changes nothing numerically.
+# arci only
+DF_ARCI_ENS=${DF_ARCI_ENS:-20}
+DF_ARCI_LEADS=99              # a 100-frame trajectory from frame 0; estimate only
+# Both modes. A window is ENS*24 rows at ~0.0144 GiB/row: 10*24 = 240 rows =
+# 4.2 GiB in one call, which fits a 6 GB card with nothing spare. 5 members per
+# call is 120 rows = 2.2 GiB (for arci, ens=20 at 5 per call is the old
+# n_micro=4). Members are independent given the latents, and the full ensemble
+# is drawn BEFORE slicing, so this changes nothing numerically.
 DF_MICRO_ENS=${DF_MICRO_ENS:-5}
 # Measured throughput on this card: 185 row-evals/s (Euler-100 at 1.85 rows/s).
 DF_RATE=${DF_RATE:-185}
 
-# One internal list for every stage, as "name|kind|param". The two CONFIG
-# variables keep their own natural spelling; everything below reads this.
-ALL_ARMS=()
-for _a in $DF_ARMS;    do ALL_ARMS+=("${_a%%:*}|const|${_a##*:}"); done
-for _a in $DF_OU_ARMS; do ALL_ARMS+=("$_a|ou|$_a"); done
-TOTAL=${#ALL_ARMS[@]}
+# One internal list for every stage, as "name|mode|latent", filtered by
+# DF_MODE / DF_LATENT. Everything below reads this.
+build_arms() {
+    ALL_ARMS=()
+    local _a _n _m _l
+    for _a in $DF_ARMS; do
+        IFS=: read -r _n _m _l <<< "$_a"
+        [[ -z "$DF_MODE"   || "$_m" == "$DF_MODE"   ]] || continue
+        [[ -z "$DF_LATENT" || "$_l" == "$DF_LATENT" ]] || continue
+        ALL_ARMS+=("$_n|$_m|$_l")
+    done
+    TOTAL=${#ALL_ARMS[@]}
+}
+build_arms
 # ──────────────────────────────────────────────────────────────────────────
 
 LOCK="$ROOT/.forecasting.lock"
@@ -113,20 +146,29 @@ count_files() {   # $1 dir, $2 name pattern
 
 fmt() { local s=$1; printf '%dh %02dm %02ds' $((s/3600)) $(((s%3600)/60)) $((s%60)); }
 
-arm_name()  { echo "${1%%|*}"; }
-arm_kind()  { local r="${1#*|}"; echo "${r%%|*}"; }
-arm_param() { echo "${1##*|}"; }
-arm_dir()   { echo "data/forecasting/${1%%|*}"; }
-arm_label() {     # what distinguishes this arm, for the log and for status
-    case "$(arm_kind "$1")" in
-        const) echo "alpha=$(arm_param "$1")" ;;
-        ou)    echo "model=$(arm_param "$1")" ;;
+arm_name()   { echo "${1%%|*}"; }
+arm_mode()   { local r="${1#*|}"; echo "${r%%|*}"; }
+arm_latent() { echo "${1##*|}"; }
+arm_is_ou()  { [[ "$(arm_latent "$1")" == ou_* ]]; }
+arm_dir() {
+    case "$(arm_mode "$1")" in
+        arci) echo "data/$(arm_name "$1")" ;;
+        *)    echo "data/forecasting/$(arm_name "$1")" ;;
     esac
 }
+arm_label() { echo "--mode $(arm_mode "$1") --latent $(arm_latent "$1")"; }
+arm_ens()   { [[ "$(arm_mode "$1")" == arci ]] && echo "$DF_ARCI_ENS"   || echo "$DF_ENS"; }
+arm_leads() { [[ "$(arm_mode "$1")" == arci ]] && echo "$DF_ARCI_LEADS" || echo "$DF_LEADS"; }
+# output units the arm should end with: windows (continuous) / trajectories (arci)
+arm_want()  { [[ "$(arm_mode "$1")" == arci ]] && echo "$DF_TRAJ" \
+                                              || echo $(( DF_TRAJ * DF_ANCHORS )); }
+# the file that marks an arm complete once all its units are on disk
+arm_done_file() { [[ "$(arm_mode "$1")" == arci ]] && echo metrics.npz \
+                                                  || echo temporal_difference.npz; }
 
-# seconds for `left` windows at this arm's cost
-arm_secs() { awk -v w="$1" -v e="$DF_ENS" -v l="$DF_LEADS" -v n="$DF_STEPS" \
-                 -v q="$DF_RATE" 'BEGIN{printf "%d", w*e*l*n/q}'; }
+# seconds for $2 units of arm $1
+arm_secs() { awk -v w="$2" -v e="$(arm_ens "$1")" -v l="$(arm_leads "$1")" \
+                 -v n="$DF_STEPS" -v q="$DF_RATE" 'BEGIN{printf "%d", w*e*l*n/q}'; }
 
 arm_forced() { case " $DF_FORCE " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
@@ -149,16 +191,18 @@ cmd_status() {
     [[ "$started" != 0 ]] && echo "elapsed    : $(fmt $(( $(date +%s) - started )))"
     [[ -f "$d/completed" ]] && echo "completed  : $(paste -sd', ' "$d/completed")"
 
-    # One file pair per window, so counting them IS the progress bar, and it
-    # survives a resume because finished windows stay on disk.
-    local want; want=$(( DF_TRAJ * DF_ANCHORS ))
+    # One file pair per window (continuous) or trajectory (arci), so counting
+    # them IS the progress bar, and it survives a resume because finished
+    # ones stay on disk.
+    local want
     printf 'arms       :\n'
     for _arm in "${ALL_ARMS[@]}"; do
         local dir n pct
         dir="$ROOT/$(arm_dir "$_arm")"
+        want=$(arm_want "$_arm")
         n=$(count_files "$dir" '*_predicts.npy')
         pct=$(( want > 0 ? 100 * n / want : 0 ))
-        printf '  %-22s %3d/%-3d windows (%d%%)  %s\n' \
+        printf '  %-22s %3d/%-3d (%d%%)  %s\n' \
                "$(arm_name "$_arm")" "$n" "$want" "$pct" "$(arm_label "$_arm")"
     done
 
@@ -166,8 +210,11 @@ cmd_status() {
     if [[ "$state" == running && "$started" != 0 ]]; then
         local dir n el
         dir="$ROOT/data/forecasting/$name"
+        want=$(( DF_TRAJ * DF_ANCHORS ))
         for _arm in "${ALL_ARMS[@]}"; do
-            [[ "$(arm_name "$_arm")" == "$name" ]] && dir="$ROOT/$(arm_dir "$_arm")"
+            if [[ "$(arm_name "$_arm")" == "$name" ]]; then
+                dir="$ROOT/$(arm_dir "$_arm")"; want=$(arm_want "$_arm")
+            fi
         done
         n=$(count_files "$dir" '*_predicts.npy')
         el=$(( $(date +%s) - started ))
@@ -289,16 +336,16 @@ check_workspace() {
 check_models() {
     local arms=''
     for _arm in "${ALL_ARMS[@]}"; do
-        [[ "$(arm_kind "$_arm")" == ou ]] && arms+=" $(arm_param "$_arm")"
+        if arm_is_ou "$_arm"; then arms+=" $(arm_latent "$_arm")"; fi
     done
     [[ -n "$arms" ]] || return 0
-    # Ask ou_forecast itself where each checkpoint is. A second copy of those
-    # paths here would go stale the moment an arm's model is swapped, and this
-    # also proves the import works before a two-hour run starts.
+    # Ask Condition_model.latents itself where each checkpoint is. A second copy
+    # of those paths here would go stale the moment an arm's model is swapped,
+    # and this also proves the import works before a two-hour run starts.
     local out rc=0
     out=$("$PY" -c '
 import sys
-from Condition_model.ou_forecast import ARMS
+from Condition_model.latents import ARMS
 bad = []
 for a in sys.argv[1:]:
     if a not in ARMS:
@@ -329,28 +376,32 @@ cmd_run() {
     RUN_STARTED=$(date +%s)
     set_status starting 0 init
     log "forecasting start  run=$RUN_ID  pid=$$"
-    log "config             split=$DF_SPLIT traj=$DF_TRAJ anchors=$DF_ANCHORS \
-ens=$DF_ENS leads=1..$DF_LEADS steps=$DF_STEPS seed=$DF_SEED"
-    log "                   no arci; each lead its own map from one anchor"
+    log "config             traj=$DF_TRAJ steps=$DF_STEPS micro_ens=$DF_MICRO_ENS"
+    log "  continuous       split=$DF_SPLIT anchors=$DF_ANCHORS ens=$DF_ENS \
+leads=1..$DF_LEADS seed=$DF_SEED; each lead its own map from one anchor"
+    log "  arci             test split, anchor 0, ens=$DF_ARCI_ENS, \
+leads=1..$DF_ARCI_LEADS, re-anchoring every 24"
+    [[ -n "$DF_MODE$DF_LATENT" ]] && \
+        log "  only             ${DF_MODE:+--mode $DF_MODE }${DF_LATENT:+--latent $DF_LATENT}"
 
-    local want total=0 left_total=0
-    want=$(( DF_TRAJ * DF_ANCHORS ))
+    local want total=0 mb_total=0
     for _arm in "${ALL_ARMS[@]}"; do
         local nm dir have left secs
         nm="$(arm_name "$_arm")"; dir="$(arm_dir "$_arm")"
+        want=$(arm_want "$_arm")
         have=$(count_files "$ROOT/$dir" '*_predicts.npy')
         left=$(( want > have ? want - have : 0 ))
         arm_forced "$nm" && left=$want              # forced: recompute all of them
-        secs=$(arm_secs "$left")
+        secs=$(arm_secs "$_arm" "$left")
         total=$(( total + secs ))
-        left_total=$(( left_total + left ))
+        mb_total=$(( mb_total + $(awk -v w="$left" -v e="$(arm_ens "$_arm")" \
+            -v l="$(arm_leads "$_arm")" 'BEGIN{printf "%d", w*(e+1)*l*2*64*64*4/1048576}') ))
         log "arm $nm   $(arm_label "$_arm")  $have/$want on disk, \
 $left to do  ~$(fmt $secs)  -> $dir"
     done
     log "estimate           ~$(fmt $total) (a complete arm is skipped)"
     log "disk               $(df -h "$ROOT" | awk 'NR==2{print $4" free ("$5" used)"}')\
-   needs ~$(awk -v w="$left_total" -v e="$DF_ENS" -v l="$DF_LEADS" \
-            'BEGIN{printf "%d MB", w*(e+1)*l*2*64*64*4/1048576}')"
+   needs ~$mb_total MB"
     log "python             $PY"
     ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
     check_workspace
@@ -359,12 +410,16 @@ $left to do  ~$(fmt $secs)  -> $dir"
     local n=0
     for _arm in "${ALL_ARMS[@]}"; do
         n=$(( n + 1 ))
-        local nm dir have
+        local nm dir have mode latent done_file
         nm="$(arm_name "$_arm")"; dir="$(arm_dir "$_arm")"
+        mode="$(arm_mode "$_arm")"; latent="$(arm_latent "$_arm")"
+        want=$(arm_want "$_arm"); done_file=$(arm_done_file "$_arm")
         have=$(count_files "$ROOT/$dir" '*_predicts.npy')
-        # Every arm's metric of record is the temporal difference, so a
-        # complete arm that lacks it gets a read-only pass over its saved
-        # windows -- no GPU, no sampler, and metrics.npz is left alone.
+        # A continuous arm's metric of record is the temporal difference, so a
+        # complete one that lacks it gets a read-only pass over its saved
+        # windows -- no GPU, no sampler, and metrics.npz is left alone. An arci
+        # arm has no temporal difference: it is complete once metrics.npz is
+        # there, and is otherwise resumed (finished trajectories are read back).
         local tdonly=0
         if arm_forced "$nm"; then
             # Clearing beats --no-resume. Overwriting in place rewrites the
@@ -384,40 +439,38 @@ $left to do  ~$(fmt $secs)  -> $dir"
             log "    old meta / curve kept in $(basename "$RUN_DIR")/prev-$nm"
             have=0
         elif [[ "$have" -ge "$want" ]]; then
-            if [[ -e "$ROOT/$dir/temporal_difference.npz" ]]; then
+            if [[ -e "$ROOT/$dir/$done_file" ]]; then
                 log "=== stage $n/$TOTAL  $nm  SKIP (complete: $have/$want on disk)"
                 echo "$nm" >> "$RUN_DIR/completed"
                 continue
             fi
-            tdonly=1
-            log "    $nm is complete; adding its temporal difference only (no gpu)"
+            if [[ "$mode" == continuous ]]; then
+                tdonly=1
+                log "    $nm is complete; adding its temporal difference only (no gpu)"
+            fi
         fi
-        case "$(arm_kind "$_arm")" in
-            const)
-                # --tdiff always; --no-metrics only when metrics.npz is already
-                # there, so a fresh arm still gets rmse / crps / ssr and its plot
-                local extra=(--tdiff)
-                [[ "$tdonly" -eq 1 ]] && extra+=(--no-metrics)
-                run_stage "$n" "$nm" "$(printf '%02d' "$n")-$nm.log" \
-                    "$PY" -m Condition_model.direct_forecast \
-                        --split "$DF_SPLIT" --n-traj "$DF_TRAJ" --anchors "$DF_ANCHORS" \
-                        --ens "$DF_ENS" --alpha "$(arm_param "$_arm")" \
-                        --n-lead "$DF_LEADS" --steps "$DF_STEPS" \
-                        --micro-ens "$DF_MICRO_ENS" --seed "$DF_SEED" \
-                        --dirname "$nm" "${extra[@]}"
+
+        # The one entry point. Only the mode-specific flags differ.
+        local cmd=("$PY" -m Condition_model.forecasting
+                   --mode "$mode" --latent "$latent"
+                   --n-traj "$DF_TRAJ" --steps "$DF_STEPS"
+                   --micro-ens "$DF_MICRO_ENS" --dirname "$nm")
+        case "$mode" in
+            continuous)
+                cmd+=(--split "$DF_SPLIT" --anchors "$DF_ANCHORS" --ens "$DF_ENS"
+                      --n-lead "$DF_LEADS" --seed "$DF_SEED" --tdiff)
+                # The OU arms write temporal_difference.npz and meta.json only.
+                # A constant arm gets --no-metrics only when it is complete, so a
+                # fresh one still gets rmse / crps / ssr and its plot.
+                if arm_is_ou "$_arm" || [[ "$tdonly" -eq 1 ]]; then
+                    cmd+=(--no-metrics)
+                fi
                 ;;
-            ou)
-                # no --plot: these arms write metrics.npz and meta.json only
-                run_stage "$n" "$nm" "$(printf '%02d' "$n")-$nm.log" \
-                    "$PY" -m Condition_model.ou_forecast \
-                        --arm "$(arm_param "$_arm")" \
-                        --split "$DF_SPLIT" --n-traj "$DF_TRAJ" --anchors "$DF_ANCHORS" \
-                        --ens "$DF_ENS" \
-                        --n-lead "$DF_LEADS" --steps "$DF_STEPS" \
-                        --micro-ens "$DF_MICRO_ENS" --seed "$DF_SEED" \
-                        --dirname "$nm"
+            arci)
+                cmd+=(--ens "$DF_ARCI_ENS")
                 ;;
         esac
+        run_stage "$n" "$nm" "$(printf '%02d' "$n")-$nm.log" "${cmd[@]}"
     done
 
     set_status finished "$TOTAL" all
@@ -427,18 +480,22 @@ $left to do  ~$(fmt $secs)  -> $dir"
     for _arm in "${ALL_ARMS[@]}"; do
         local nm dir have
         nm="$(arm_name "$_arm")"; dir="$(arm_dir "$_arm")"
+        want=$(arm_want "$_arm")
         have=$(count_files "$ROOT/$dir" '*_predicts.npy')
-        local need='temporal_difference.npz'          # the metric of record
-        [[ "$(arm_kind "$_arm")" == const ]] && need+=' metrics.npz'
-        log "  OK      $dir  ($have/$want windows)"
+        local need
+        need=$(arm_done_file "$_arm")                 # the metric of record
+        if [[ "$(arm_mode "$_arm")" == continuous ]] && ! arm_is_ou "$_arm"; then
+            need+=' metrics.npz'
+        fi
+        log "  OK      $dir  ($have/$want on disk)"
         for _f in $need; do
             [[ -e "$ROOT/$dir/$_f" ]] || log "  MISSING $dir/$_f"
         done
         [[ "$have" -eq "$want" ]] || log "  WARNING expected $want, found $have"
         summary+=" $nm:$have"
     done
-    log 'all arms are on the same windows with the same innovations, so their'
-    log 'metrics differ only by the latent chain. Next: temporal difference.'
+    log 'the continuous arms are on the same windows with the same innovations,'
+    log 'so their metrics differ only by the latent chain.'
     notify finished "Forecasting done:$summary"
 }
 
@@ -452,6 +509,22 @@ case "${1:-}" in
         RUN_ID=notify-test RUN_DIR=/tmp notify finished 'Test from ./forecasting.sh'
         ;;
     start)
+        shift
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --mode)   DF_MODE="${2:?--mode needs a value}";     shift 2 ;;
+                --latent) DF_LATENT="${2:?--latent needs a value}"; shift 2 ;;
+                *) echo "forecasting.sh: unknown option $1 (start takes --mode, --latent)" >&2
+                   exit 2 ;;
+            esac
+        done
+        build_arms
+        if [[ "$TOTAL" -eq 0 ]]; then
+            echo "forecasting.sh: no arm in DF_ARMS matches" \
+                 "${DF_MODE:+--mode $DF_MODE }${DF_LATENT:+--latent $DF_LATENT}" >&2
+            exit 2
+        fi
+        export DF_MODE DF_LATENT        # the detached job rebuilds the same list
         RUN_ID="forecasting-$(date '+%Y%m%d-%H%M%S')"
         RUN_DIR="$ROOT/logs/$RUN_ID"
         mkdir -p "$RUN_DIR"
@@ -470,5 +543,5 @@ case "${1:-}" in
         : "${RUN_ID:?}" "${RUN_DIR:?}"
         cmd_run
         ;;
-    *) sed -n '3,43p' "$0"; exit 2 ;;
+    *) sed -n '3,54p' "$0"; exit 2 ;;
 esac

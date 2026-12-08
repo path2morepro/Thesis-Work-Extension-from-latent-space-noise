@@ -1,6 +1,5 @@
 from pathlib import Path
 import re
-import sys
 import torch
 import numpy as np
 import matplotlib.pyplot as plt
@@ -71,48 +70,6 @@ def plot_temporal_difference(diffs, filename='overview'):
     fig.savefig(ROOT / 'Result'  / f'{filename}.png', dpi=600, bbox_inches='tight')
     plt.close(fig)
 
-
-def get_latents(latent_shape, alpha, device='cpu', z0=None):
-    '''
-    expect latents shape should be like (N, ens, leads, levels, H , W)
-    only support one alpha for all the N windows
-    '''
-    assert len(latent_shape) == 6, f"you need input a 6 elements tuple, now it's like {latent_shape}" 
-    N, ens, leads, C, H, W = latent_shape # latent_shape: (n_samples * n_ens, channels, dx, dy)
-    sample_shape = (C, H, W)  # this should be the shape of one sample
-
-    z0 = torch.randn(N, ens, *sample_shape, device=device) if z0 is None else z0
-    assert z0.shape == (N, ens, *sample_shape), f"If you pass z0 as a parameter pls keep the dimension, not {z0.shape}"
-    zs = torch.zeros(latent_shape, device=device)
-    zs[:, :, 0, ...] = z0
-
-    # for each trajectory
-    # sample ensemble times independently
-    # sample N  trajectories times independently
-        
-    if isinstance(alpha, float):
-        # alpha would be baseline alpha
-        alpha = np.full(leads-1, alpha)
-
-    if isinstance(alpha, np.ndarray):
-        # alpha would be fitted by kernel or just empirical mean
-        if len(alpha.shape) == 1:
-            alpha = np.repeat(alpha[None, :], N, axis=0)
-        alpha = torch.tensor(alpha, device=device)
-
-    if alpha.shape == torch.Size([leads - 1]):
-        alpha = alpha[None, :].to(device)
-
-    assert alpha.shape[0] == N, f"The number of alpha and number of trajectories should keep same. now they are {N}, {alpha.shape[0]}"
-    assert alpha.shape == (N, leads-1), f"It should be like (N, 23) anyway, but now it's {alpha.shape}"
-    assert alpha.is_cuda, "Are you going to perform forecasting with CPU?"
-
-    for t in range(1, leads):
-        noise = torch.randn(N, ens, *sample_shape, device=device)
-        idx = t - 1 
-        alpha_t = alpha[:, t - 1][:, None, None, None, None]
-        zs[:, :, t, ...] = alpha_t * zs[:, :, idx, ...] + (1 - alpha_t**2).sqrt() * noise
-    return zs
 
 def visualize_results(x, n_col):
     '''
@@ -219,12 +176,8 @@ def get_window(meta, data_dir, std=2660):
         if traj_id in hit: 
             traj = hit.get(traj_id)
         else:
-            try:
-                file_name = data_dir / f'sqg_N64_1hrly_{traj_id}.npy'
-                traj = np.load(file_name)
-            except Exception as e:
-                print(f"Error loading {file_name}: {e}")
-                return "BOOM!"
+            file_name = data_dir / f'sqg_N64_1hrly_{traj_id}.npy'
+            traj = np.load(file_name)
             hit[traj_id] = traj
 
         anchor_id = anchor_ids[i]
@@ -340,7 +293,7 @@ def pixel_level_test(Z, ds='euler'):
 
 def p_histogram(p, title, flex_scale=False, save=False, fine_bins=False, ds='euler'):
 
-    assert title in ["z-test", "chi-square", "Sharpiral-Wilk"], "only z-test, chi-square, Sharpiral-Wilk are supported"
+    assert title in ["z-test", "chi-square", "Shapiro-Wilk"], "only z-test, chi-square, Shapiro-Wilk are supported"
     L, D = p.shape
     if flex_scale:
         fig, axes = plt.subplots(4, 6, figsize=(18, 10))
