@@ -16,4 +16,3 @@ archive/
 
 *.npy
 data/
-*.pth
