@@ -15,42 +15,6 @@ from .loss import flow_matching_loss
 import argparse
 
 
-"""
-Conditional Flow-Matching Training.
-
-Trains p(x_{t+k} | x_t, lead=k) via linear stochastic interpolant.
-
-Key changes from original:
-- Dataset now samples anchor t from any valid frame (not just frame 0).
-- max_lead=24, leads 1..24; lead 0 dropped — the forecast path never queries it.
-- Train/val are separate DIRECTORIES (Data/train, Data/val); no in-folder split.
-- Anchors are redrawn every epoch via dataset.set_epoch(epoch).
-- LABEL_DROPOUT=0.0 (CFG not used in this project).
-"""
-
-
-# ============================================================================
-# Config
-# ============================================================================
-
-# Paths, NORM_STD, MAX_LEAD and the model architecture (build_model) live in
-# config.py, shared with forecasting and inversion.
-
-# ── data ──────────────────────────────────────────────────────────────────
-# Anchors drawn per trajectory per epoch. Epoch size is
-#   n_files * anchors_per_file * MAX_LEAD
-# so these two numbers set how long an epoch is:
-#   train  1200 files * 4 * 24 = 115,200 pairs  -> 3,600 batches @ 32
-#   val     150 files * 1 * 24 =   3,600 pairs  ->   112 batches @ 32
-# Trajectory length is read per file by the dataset, so no MAX_FRAMES here.
-#
-# These are an EPOCH-SIZE knob, not a data knob. Anchors are redrawn every
-# epoch by set_epoch, so the pool they are drawn from is fixed and complete:
-# 600 files of 100 frames (76 anchors) + 600 of 101 (77) = 91,800 anchors,
-# x 24 leads = 2,203,200 distinct pairs. Raising TRAIN_ANCHORS at a fixed
-# NUM_EPOCHS therefore buys nothing but more compute -- it is the same lever
-# as raising NUM_EPOCHS, and the short epoch is preferable because the LR
-# step, the val pass and the best-checkpoint test all happen per epoch.
 TRAIN_ANCHORS  = 4
 VAL_ANCHORS    = 1
 

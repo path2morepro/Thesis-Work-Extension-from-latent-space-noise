@@ -1,16 +1,3 @@
-"""Train the time-varying OU models of the latents. Entry point: ./train_ou.sh.
-
-    --x0 no   --fit c2        c2_{ds}_withoutx0   TimeVaryingOU, x0-free            (was Analysis/tvOU.py)
-    --x0 own  --fit c2        c2_{ds}             X0ConditionedOU, own x0           (was Analysis/tvOU_x0.py own)
-    --x0 same --fit c2        c2_{ds}_same_x0     X0ConditionedOU, one x0 for all   (was Analysis/tvOU_x0.py same)
-    --x0 own  --fit sigma_c2  Sigma_n_c2_{ds}     X0ConditionedOU + hand features   (was Analysis/c2_n_sigma.ipynb)
-
-{ds} is --dataset (euler by default). Every preset keeps the recipe it was trained with,
-so the presets differ in learning-rate schedule, early stopping and which epoch is saved.
-Writes OU_process/Models/<name>.pt and, in OU_process/Result, the loss plot and <name>_history.json.
-Retraining overwrites the checkpoint, and Condition_model.latents loads c2_euler_withoutx0.pt
-and c2_euler.pt, so a forecast folder written with the old file will refuse to resume (sha check).
-"""
 import argparse
 import json
 import matplotlib

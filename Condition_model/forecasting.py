@@ -1,20 +1,3 @@
-"""Every forecast goes through this module, and forecasting.sh calls only it.
-
-    python -m Condition_model.forecasting --mode continuous --latent 0
-    python -m Condition_model.forecasting --mode continuous --latent 1
-    python -m Condition_model.forecasting --mode continuous --latent ou_no_x0
-    python -m Condition_model.forecasting --mode continuous --latent ou_x0
-    python -m Condition_model.forecasting --mode arci       --latent constant
-
-    main()                          the only command line, dispatches on --mode
-      arci       -> perform_arci_forecasting        whole test trajectories,
-                                                    re-anchoring every 24 leads
-      continuous -> perform_continuous_forecasting  leads 1..24 from one anchor
-    forecasting()                   the only call to sampler.sample
-
---latent is 0 (uncorrelated), 1 (fixed), constant (ALPHA_CONST), any other
-number as the constant alpha, or an OU arm of Condition_model.latents.
-"""
 import argparse
 import json
 import time
@@ -80,12 +63,7 @@ def forecasting(sampler, z, x0, max_lead=MAX_LEAD, micro_batch=None):
                       whole window at once. Rows are independent conditional
                       samples and the network has no cross-batch operation (73
                       GroupNorm, zero BatchNorm), so this is exact in exact
-                      arithmetic. In fp32 it is NOT bit-identical -- measured
-                      max|diff| ~9e-6, because the batch size feeds into the
-                      reduction order inside the conv/matmul kernels -- which is
-                      ~3000x below the lead-1 RMSE (2.6e-2), so it cannot move
-                      any metric. A genuine row misalignment would show at O(1)
-                      (swapping two members gives 1.2).
+                      arithmetic. 
 
     Returns:
         pred : (ens, L, C, H, W) on cpu
@@ -132,13 +110,6 @@ def arci(
 ):
     """AR + continuous-lead forecasting of ONE trajectory, from `anchor` to its end.
 
-    The model only knows direct leads 1..max_lead, so reaching the end of a
-    100-frame trajectory means re-anchoring on its own forecast every max_lead
-    steps. There is no n_ar / max_ar knob: the number of windows is whatever it
-    takes to cover the trajectory, ceil(n / max_lead). The old code derived
-    n_ar with a floor division and silently dropped the tail -- with anchor=0 it
-    stopped at state 96 and never forecast 97, 98, 99.
-
     Args:
         sampler   : CondSampler, already loaded and on `device`
         traj      : (T, C, H, W) ONE normalised trajectory
@@ -149,14 +120,7 @@ def arci(
         latent_fn : optional replacement for get_latent_chain, called as
                     latent_fn(x0, ens, n, device) -> (ens, n, C, H, W)
                     with x0 = traj[anchor]
-        micro_ens : members per sampler call, i.e. micro_ens * max_lead rows.
-                    A full window is ens * max_lead rows; 480 rows OOMs on a
-                    6 GB card, so ens=20 needs 5 (120 rows, 2.2 GiB). The cap
-                    is sized from the LARGEST window once: recomputing it per
-                    window would cut the short final window into even smaller
-                    pieces for no memory benefit. It does not touch the AR
-                    structure -- windows stay sequential, because each one
-                    re-anchors on the previous window's output.
+        micro_ens : members per sampler call
 
     Returns:
         predicts : (n, ens, C, H, W)  flat over lead; index 0 is anchor+1
@@ -200,14 +164,6 @@ def arci(
     return predicts, truth
 
 
-# The pooled lag-1 correlation of the inverted val latents, measured over all
-# 1200 windows by Analysis/utils.compute_scalar_alpha (raw, not centered):
-#     alpha = S01 / sqrt(S00 * S11) = 0.7133258747
-# Deliberately the CORRELATION and not the cubic MLE (0.7459660702): the cubic
-# assumes unit-variance latents, and the measured per-lead variance runs
-# 0.577 (lead 1) to 0.943 (lead 23), so that assumption does not hold.
-# get_latent_chain is variance-preserving by construction, so the quantity it
-# has to reproduce is the correlation.
 ALPHA_CONST = 0.7133258747
 
 
@@ -217,16 +173,6 @@ def perform_arci_forecasting(n_traj=50, ens=20, alpha=ALPHA_CONST, micro_ens=5,
                              test_pl=False, resume=True):
     '''AR+continuous forecast of whole test trajectories with a constant-alpha
     latent chain, writing results and metrics as it goes.
-
-    One trajectory at a time, saved and then dropped. The previous version
-    collected every result in a list before doing anything with them, which at
-    50 trajectories is 3.2 GiB of float32 held at once -- more than this
-    machine has free. Peak is now one trajectory, about 65 MiB, so the run
-    size is limited by disk rather than RAM.
-
-    GIFs are not produced. Rendering 99 frames x 50 trajectories through
-    matplotlib needed every result in memory at the end, which is exactly what
-    this restructure removes; the saved .npy files can be animated afterwards.
 
     Args:
         n_traj        : test trajectories to forecast, from the start of the split

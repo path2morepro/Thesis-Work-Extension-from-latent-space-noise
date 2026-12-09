@@ -6,13 +6,10 @@ __MACOSX/
 *.csv
 *.zarr
 .claude/
-Visual/
-report/
 
 
 logs/
 archive/
-*.md
 
 *.npy
 Data/

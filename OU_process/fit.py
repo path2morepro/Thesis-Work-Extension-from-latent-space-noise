@@ -1,5 +1,3 @@
-"""Time-varying OU models of the latents: data, models, losses, training, plots and sampling.
-Library only; the entry point is OU_process/train_ou.py (./train_ou.sh)."""
 import sys
 import math
 from pathlib import Path

@@ -40,20 +40,13 @@ def _npy_n_frames(path):
 
 
 class SQGLeadTimeDataset(Dataset):
-    """Training pairs for p(x_{a+lead} | x_a, lead). Training only.
+    """Training pairs for p(x_{tau+lead} | x_tau, lead). Training only.
 
     One item is ONE pair, returned as (x0, xt, lead_label) — the order train.py
     unpacks and flow_matching_loss(model, x_t, x_t1, lead_time) expects.
 
-    anchor : frame index inside a trajectory, 0 .. T-1-max_lead
-    lead   : how many frames ahead the target is, 1 .. max_lead
-
-    Splits are directories — pass DATA_TRAIN / DATA_VAL / DATA_TEST. Two
-    datasets differ only by their path. Everything here is indexed by POSITION
-    in the folder; 
-    the trajectory id is carried along for traceability and is
-    never used as an index, because ids and positions are different now
-    (Data/val holds ids 1200..1349 at positions 0..149).
+    anchor : /tau in report, frame index inside a trajectory, 0 .. T-1-max_lead
+    lead   : /t in report, how many frames ahead the target is, 1 .. max_lead
 
     Anchors are redrawn every epoch, so capping them at `anchors_per_file` sets
     the epoch SIZE without discarding data: a 100-frame file has 76 valid
@@ -196,14 +189,6 @@ class SQGDataset(Dataset):
         traj    : (T, C, H, W) float32, already normalised
         traj_id : int, parsed from the filename
 
-    ARCI rolls out to the end of a trajectory, so it needs all of it — there is
-    nothing to sample here, and no memmap: the 150 test trajectories are about
-    0.5 GB in float32, which is fine to hold. The id comes along so a forecast
-    can always be traced back to the file it came from.
-
-    Normalisation happens ONCE, at load. The previous version divided by std in
-    __init__ and again in __getitem__, so every value came out std**2 (a factor
-    of 2660) too small.
     """
 
     def __init__(self, data_path, mean=0, std=NORM_STD, limit=None):

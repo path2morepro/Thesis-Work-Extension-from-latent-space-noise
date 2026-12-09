@@ -1,29 +1,3 @@
-"""Latents from the fitted time-varying OU models, for --mode continuous.
-
-Not an entry point: Condition_model.forecasting is the only one. This module
-only answers "where do the latents come from" when --latent names an OU arm.
-
-    constant a   z_k = a   z_{k-1} + sqrt(1 - a^2)   eps_k    (forecasting.get_latent_chain)
-    OU arm       z_k = a_k z_{k-1} + sqrt(1 - a_k^2) eps_k    a_k = exp(-c2_k / 2)
-                                                              from a fitted net
-
-Both arms are c2-only fits: the latents are treated as unit variance, so only
-alpha is modelled (OU_process/fit.py, c2_mle). Both were fitted on the Euler
-latents of Data/invert/from_val (the VAL split), so forecasting on test is
-honest.
-
-    ou_no_x0   OU_process/Models/c2_euler_withoutx0.pt   TimeVaryingOU
-               c2(lead, ch, y), two Fourier modes in y (./train_ou.sh --x0 no --fit c2).
-               alpha varies with lead but is flat across the box, so this is
-               effectively a per-lead scalar.
-    ou_x0      OU_process/Models/c2_euler.pt             X0ConditionedOU
-               c2(lead, ch, y, x0). The anchor state goes through a whole-box
-               dilated CNN and tilts a per-pixel linear readout (FiLM-style:
-               a conditional linear layer, base + A(lead,ch,y) . F(x0)).
-               val nll 0.0115, a 7.5x reduction. Box-mean alpha is the SAME as
-               the x0-free arm; what x0 buys is the spatial pattern (per-pixel
-               alpha spans 0.35..0.92 against 0.767..0.774).
-"""
 import os
 from pathlib import Path
 

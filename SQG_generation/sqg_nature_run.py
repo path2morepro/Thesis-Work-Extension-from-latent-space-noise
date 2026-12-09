@@ -1,13 +1,3 @@
-"""Generate SQG nature-run trajectories, in parallel across CPU cores.
-
-Each trajectory is fully independent, so they are farmed out to worker
-processes. Physics is unchanged from the original serial version.
-
-Run through the split table in generate_sqg.sh:
-    ./generate_sqg.sh --split train|val|test
-or directly, e.g. a small test batch:
-    python SQG_generation/sqg_nature_run.py --out-dir /tmp/sqg --first-id 1350 --count 2
-"""
 import argparse
 import functools
 import multiprocessing as mp
@@ -22,15 +12,7 @@ from tqdm import tqdm
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))          # so `import sqgturb` works
 
-# ── model parameters ──────────────────────────────────────────────────────
-# "dt" is tied to "N" by the CFL condition — dt must shrink if N grows, or the
-# scheme goes unstable. "diff_efold" is the numerical dissipation that stops
-# energy piling up at the largest wavenumbers (smallest scales).
-# Known-good combinations:
-#   N=1024 dt=40   diff_efold=900.         N=128 dt=600  diff_efold=86400./3.
-#   N=512  dt=90   diff_efold=1800.        N=96  dt=900  diff_efold=86400./3.
-#   N=256  dt=90   diff_efold=86400./16.   N=32  dt=2400 diff_efold=86400.*3
-#   N=192  dt=300  diff_efold=86400./8.    N=16  dt=4800 diff_efold=86400.*9
+
 N          = 64
 dt         = 1200
 diff_efold = 86400.
@@ -38,11 +20,6 @@ diff_efold = 86400.
 norder  = 8        # order of hyperdiffusion
 dealias = True     # dealiased with 2/3 rule?
 
-# Ekman damping coefficient r = dek*N**2/f, dek = ekman depth = sqrt(2.*Av/f)
-# Av (turb viscosity) = 2.5 gives dek = sqrt(5/f) = 223.
-# For ocean Av is 1-5, land 5-50 (Lin and Pierrehumbert, 1988), i.e. ekman
-# depth 141-316 m over ocean. Spindown time of a barotropic vortex is
-# tau = H/(f*dek): 10 days for H=10km, f=0.0001, dek=100m.
 dek       = 0      # applied only at surface if symmetric=False
 nsq       = 1.e-4
 f         = 1.e-4
