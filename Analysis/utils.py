@@ -48,11 +48,12 @@ def temporal_difference(x):
     x = x.reshape(N, L, ens, -1)
     return np.abs(np.diff(x, axis=1)).mean(axis=(0, 2, 3))
 
-def plot_temporal_difference(diffs, filename='overview'):
+def plot_temporal_difference(diffs, filename='overview', out_dir=ROOT / 'Result'):
     '''
     Plot several temporal-difference curves on one axis.
 
     diffs  : dict label -> (L-1,) array from temporal_difference
+    out_dir: folder of the figure, saved as out_dir / f'{filename}.png'
     styles : optional dict label -> extra ax.plot kwargs (e.g. a dashed truth line)
     '''
     markers = cycle(['o', 's', '^', 'D', 'v', 'P', 'X', '*'])
@@ -67,7 +68,7 @@ def plot_temporal_difference(diffs, filename='overview'):
     ax.set_ylabel(r'$\Delta x$')
     ax.legend(fontsize='small')
     ax.grid(alpha=0.3)
-    fig.savefig(ROOT / 'Result'  / f'{filename}.png', dpi=600, bbox_inches='tight')
+    fig.savefig(Path(out_dir) / f'{filename}.png', dpi=600, bbox_inches='tight')
     plt.close(fig)
 
 
