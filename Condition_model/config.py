@@ -21,12 +21,12 @@ DATA_TEST  = DATA_PATH / 'test'       #  150 files, ids 1350..1499
 
 # The trained model. Every stage that loads it (forecasting, inversion) takes
 # SAVE_PATH from here.
-MODEL_NAME = 'randomAnchor_n_24pred_formal_v2'
+MODEL_NAME = 'conditional_flowmatching_v2'
 MODEL_DIR  = PROJECT_ROOT / 'models'
 SAVE_PATH  = MODEL_DIR / f'{MODEL_NAME}.pth'                 # best val, what everything loads
-LAST_PATH  = MODEL_DIR / f'{MODEL_NAME}_last.pth'            # resume the training from interruption
+LAST_PATH  = MODEL_DIR / 'conditional_flowmatching_keeptraining.pth'   # resume the training from interruption
 LOG_PATH   = MODEL_DIR / f'{MODEL_NAME}_training_log.csv'
-PLOT_PATH  = MODEL_DIR / f'{MODEL_NAME}_loss_curves.png'
+PLOT_PATH  = MODEL_DIR / f'{MODEL_NAME}.png'
 
 
 # ── data ──────────────────────────────────────────────────────────────────
