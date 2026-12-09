@@ -15,4 +15,5 @@ archive/
 *.md
 
 *.npy
-data/
+Data/
+

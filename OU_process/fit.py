@@ -1,22 +1,67 @@
-
-from utils import *
+"""Time-varying OU models of the latents: data, models, losses, training, plots and sampling.
+Library only; the entry point is OU_process/train_ou.py (./train_ou.sh)."""
 import sys
 import math
+from pathlib import Path
 import numpy as np
 import torch
+import matplotlib.pyplot as plt
 from torch.nn.functional import silu, softplus
 
-if str(ROOT.parent) not in sys.path:
-    sys.path.append(str(ROOT.parent))                 # Condition_model lives next to Analysis/
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.append(str(PROJECT_ROOT))                # Analysis and Condition_model live next to OU_process/
+from Analysis.utils import load_invert
 from Condition_model.forecasting import ALPHA_CONST
-
-invert_euler960 = ROOT.parent / 'data' / 'invert' / 'from_val'
-invert_rk4150 = ROOT.parent / 'data' / 'invert' / 'from_val_rk4'
-model_save_path = ROOT / 'Models'                     # ROOT is already the Analysis folder
-result_path = ROOT / 'Result'
 
 
 # ----------------------------------------------------------------------------- data
+def get_window(meta, data_dir, std=2660):
+    '''Expect meta is [N, 2]
+    where N is the number of windows
+    and for each n there would be a traj_idx, and anchor idx
+
+    the input should be torch data and the output is also torch data.
+
+    if you want to optimize this implement
+    there would be multiple windows sample from one trajectory
+    you can try to read each trajectory only once 
+    '''
+
+    if meta.device.type == 'cuda':
+        meta = meta.cpu()
+
+
+    N = meta.shape[0]
+    traj_ids = meta[:, 0]
+    anchor_ids = meta[:, 1]
+    windows = torch.empty((N, 24, 2, 64, 64))
+    X0s = torch.empty((N, 2, 64, 64))
+    hit = {}
+    
+    for i in range(N):
+
+        traj_id = traj_ids[i]
+        if not isinstance(traj_id, int):
+            traj_id = int(traj_id.item())
+
+        if traj_id in hit: 
+            traj = hit.get(traj_id)
+        else:
+            file_name = data_dir / f'sqg_N64_1hrly_{traj_id}.npy'
+            traj = np.load(file_name)
+            hit[traj_id] = traj
+
+        anchor_id = anchor_ids[i]
+        if not isinstance(anchor_id, int):
+            anchor_id = int(anchor_id.item())
+
+        physical_window = traj[(anchor_id+1):anchor_id+25, ... ]
+        X0s[i] = torch.as_tensor(traj[anchor_id] / std)
+        windows[i] = torch.as_tensor(physical_window.astype(np.float32) / std)
+    return windows, X0s
+
+
 class TrajDataset():
     """Trajectory-wise batches on the factored (lead, ch, x, y) grid.
 
@@ -25,7 +70,7 @@ class TrajDataset():
     Optional X0 (condition=True): (n, 2, 64, 64) physical state at the anchor, standardised in get_window().
     A batch is (lead, z_prev, z_next, x0) with z_prev / z_next of shape (b, K, C, H, W) and x0 None
     when condition=False."""
-    def __init__(self, path, split, device, traj_per_batch=8, physical_dir=ROOT.parent / 'data' / 'val',
+    def __init__(self, path, split, device, traj_per_batch=8, physical_dir=PROJECT_ROOT / 'Data' / 'val',
                  condition=False, train_frac=0.8):
         Z, traj_ids, anchors = load_invert(path)
         n_train = int(len(Z) * train_frac)
@@ -377,3 +422,52 @@ def plot_loss(history, path):
     fig.savefig(path, dpi=150)
     plt.close(fig)
 
+
+# ----------------------------------------------------------------------------- sampling
+@torch.no_grad()
+def get_latents(latent_shape, model, x0=None, device='cpu', batch=8):
+    '''
+    Sample latent trajectories from a trained time-varying OU model of fit.py (always with an ensemble).
+
+    latent_shape = (N, E, L, C, H, W): N windows, E members, L leads (index 0 = lead 1).
+    model: TimeVaryingOU or X0ConditionedOU from fit.py, already on `device`, called as model(lead, x0).
+        fit_sigma=True  -> returns (sigma, c2)
+        fit_sigma=False -> returns c2 only, and z is unit variance (sigma = 1), as in c2_mle
+    x0: (N, C, H, W) physical state at the anchor, scaled like in training (get_window, std=2660).
+        Needed for X0ConditionedOU; may be None for the x0-free TimeVaryingOU.
+
+    Same chain the training loss scores, per pixel:
+        xi_1 ~ N(0, 1)
+        xi_k = alpha_k * xi_{k-1} + sqrt(1 - alpha_k^2) * noise,   alpha_k = exp(-c2_k / 2)
+        z_k  = sigma(lead k) * xi_k
+    so Var(z_k) = sigma_k^2 and corr(z_{k-1}, z_k) = alpha_k.
+    Returns zs of shape (N, E, L, C, H, W).
+    '''
+    assert len(latent_shape) == 6, f"you need input a 6 elements tuple, now it's like {latent_shape}"
+    N, E, L, C, H, W = latent_shape
+    assert x0 is None or x0.shape[0] == N, "Generated latent space data should match the physical condition state."
+    fit_sigma = getattr(model, 'fit_sigma', True)
+    was_training = model.training
+    model.eval()                                            # switch off dropout in the CNN
+
+    lead = torch.arange(1, L + 1, dtype=torch.float32, device=device)   # leads 1..L, one model call
+    zs = torch.empty(latent_shape, device=device)
+    for s in range(0, N, batch):                            # chunk over windows to bound GPU memory
+        x0_b = None if x0 is None else x0[s:s + batch].to(device).float()
+        b = min(batch, N - s)
+        out = model(lead, x0_b)                             # each (b or 1, L, C, H or 1, W)
+        sigma, c2 = out if fit_sigma else (None, out)
+        c2 = c2[:, 1:].unsqueeze(1)                         # c2 on [k-1, k] for leads k = 2..L; 1 = ensemble dim
+        alpha = torch.exp(-0.5 * c2)
+        std_innov = (-torch.expm1(-c2)).sqrt()              # sqrt(1 - alpha^2)
+        if fit_sigma:
+            sigma = sigma.unsqueeze(1)                      # (b or 1, 1, L, C, H or 1, W), broadcasts over E
+
+        xi = torch.randn(b, E, C, H, W, device=device)      # lead 1 marginal
+        zs[s:s + b, :, 0] = sigma[:, :, 0] * xi if fit_sigma else xi
+        for k in range(1, L):                               # Z index k is lead k+1, uses c2 index k-1
+            xi = alpha[:, :, k - 1] * xi + std_innov[:, :, k - 1] * torch.randn_like(xi)
+            zs[s:s + b, :, k] = sigma[:, :, k] * xi if fit_sigma else xi
+
+    model.train(was_training)
+    return zs

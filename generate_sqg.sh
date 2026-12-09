@@ -6,9 +6,9 @@
 # The split fixes the trajectory ids, how many there are and where they go
 # (the same table as Condition_model/config.py):
 #
-#   train   ids    0..1199   1200 files   data/train
-#   val     ids 1200..1349    150 files   data/val
-#   test    ids 1350..1499    150 files   data/test
+#   train   ids    0..1199   1200 files   Data/train
+#   val     ids 1200..1349    150 files   Data/val
+#   test    ids 1350..1499    150 files   Data/test
 #
 # A trajectory whose .npy already exists is skipped, so existing files are
 # never overwritten and an interrupted run continues where it stopped.
@@ -34,4 +34,4 @@ case "$SPLIT" in
 esac
 
 exec "$PY" "$ROOT/SQG_generation/sqg_nature_run.py" \
-    --out-dir "$ROOT/data/$SPLIT" --first-id "$FIRST_ID" --count "$COUNT"
+    --out-dir "$ROOT/Data/$SPLIT" --first-id "$FIRST_ID" --count "$COUNT"

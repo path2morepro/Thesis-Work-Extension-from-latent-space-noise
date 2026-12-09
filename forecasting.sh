@@ -21,13 +21,13 @@
 #   uncorrelated_noise   --latent 0          a = 0   z_k = eps_k    a fresh latent each lead
 #   fixed_noise          --latent 1          a = 1   z_k = z_{k-1}  one latent, every lead
 #   ou_no_x0             --latent ou_no_x0   a_k = exp(-c2_k / 2), c2(lead, ch, y)
-#                                            Analysis/Models/c2_euler_withoutx0.pt
+#                                            OU_process/Models/c2_euler_withoutx0.pt
 #   ou_x0                --latent ou_x0      a_k = exp(-c2_k / 2), c2(lead, ch, y, x0)
-#                                            Analysis/Models/c2_euler.pt, val nll 0.0115
+#                                            OU_process/Models/c2_euler.pt, val nll 0.0115
 # At a=1 the sqrt(1-a^2) factor is exactly 0, so the innovations are still
 # drawn and then discarded -- which is what keeps the arms paired. The OU
-# models (Analysis/fit.py, c2 only) were fitted on the Euler latents of
-# data/invert/from_val. Box-mean a_k is the same for both (0.79 -> 0.74); what
+# models (OU_process/fit.py, c2 only) were fitted on the Euler latents of
+# Data/invert/from_val. Box-mean a_k is the same for both (0.79 -> 0.74); what
 # x0 buys is the spatial pattern. The OU arms write temporal_difference.npz
 # and meta.json only -- no metrics, no plots.
 #
@@ -42,7 +42,7 @@
 # re-anchoring on its own forecast every 24, ens=20, 50 trajectories, one
 # constant-alpha chain over the whole rollout:
 #   predict_constant_alpha   --latent constant   a = 0.7133258747, the measured lag-1
-# It writes data/<name>/ (NOT under data/forecasting/), sample{NN}_*.npy,
+# It writes Data/<name>/ (NOT under Data/forecasting/), sample{NN}_*.npy,
 # metrics.npz and metrics.png -- no temporal difference.
 #
 # An arm whose output is complete is SKIPPED (continuous: all windows plus
@@ -76,7 +76,7 @@ fi
 
 # ── CONFIG ────────────────────────────────────────────────────────────────
 # Every arm is "name:mode:latent", run in this order. name is the output
-# folder: data/forecasting/<name> for continuous, data/<name> for arci.
+# folder: Data/forecasting/<name> for continuous, Data/<name> for arci.
 DF_ARMS=${DF_ARMS:-"\
 uncorrelated_noise:continuous:0 \
 fixed_noise:continuous:1 \
@@ -132,7 +132,7 @@ build_arms
 # ──────────────────────────────────────────────────────────────────────────
 
 LOCK="$ROOT/.forecasting.lock"
-NOTIFY_PY="$ROOT/tools/notify.py"
+NOTIFY_PY="$ROOT/Tools/notify.py"
 NOTIFY_ENV="${NOTIFY_ENV:-$HOME/.config/thesis-notify.env}"
 LATEST="$ROOT/logs/forecasting-latest"
 
@@ -152,8 +152,8 @@ arm_latent() { echo "${1##*|}"; }
 arm_is_ou()  { [[ "$(arm_latent "$1")" == ou_* ]]; }
 arm_dir() {
     case "$(arm_mode "$1")" in
-        arci) echo "data/$(arm_name "$1")" ;;
-        *)    echo "data/forecasting/$(arm_name "$1")" ;;
+        arci) echo "Data/$(arm_name "$1")" ;;
+        *)    echo "Data/forecasting/$(arm_name "$1")" ;;
     esac
 }
 arm_label() { echo "--mode $(arm_mode "$1") --latent $(arm_latent "$1")"; }
@@ -209,7 +209,7 @@ cmd_status() {
     # ETA from this run's own rate, over the arm currently being written.
     if [[ "$state" == running && "$started" != 0 ]]; then
         local dir n el
-        dir="$ROOT/data/forecasting/$name"
+        dir="$ROOT/Data/forecasting/$name"
         want=$(( DF_TRAJ * DF_ANCHORS ))
         for _arm in "${ALL_ARMS[@]}"; do
             if [[ "$(arm_name "$_arm")" == "$name" ]]; then
@@ -319,7 +319,7 @@ run_stage() {
 }
 
 check_workspace() {
-    local d="data/$DF_SPLIT"
+    local d="Data/$DF_SPLIT"
     if [[ ! -d "$ROOT/$d" ]] || [[ -z "$(ls -A "$ROOT/$d" 2>/dev/null)" ]]; then
         log "FATAL: missing or empty: $d"
         log "       this checkout is $ROOT"

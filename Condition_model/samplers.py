@@ -30,7 +30,7 @@ class CondSampler:
     ):
         """
         Args:
-            model_path   : path to saved state dict (.pth)
+            model_path   : .pth with a state dict or a full training checkpoint
             device       : torch device
             steps        : integration steps, forward and inverse (invert=True)
             debug        : if True, sample() returns full trajectory tensor
@@ -46,10 +46,12 @@ class CondSampler:
                            (max|diff| 2.9e-4, pooled alpha identical to 8 dp).
         """
         # The same architecture train.py builds (config.build_model).
+        # model_path is either a plain state dict (what train.py writes to SAVE_PATH)
+        # or a full training checkpoint (what it writes to LAST_PATH), whose weights
+        # are under 'model'. conditional_flowmatching_v2.pth is the latter: epoch 300.
         self.model = build_model(device)
-        self.model.load_state_dict(
-            torch.load(model_path, map_location=device, weights_only=True)
-        )
+        ckpt = torch.load(model_path, map_location=device, weights_only=True)
+        self.model.load_state_dict(ckpt['model'] if 'model' in ckpt else ckpt)
         self.model.to(device).eval()
         for p in self.model.parameters():
             p.requires_grad_(False)

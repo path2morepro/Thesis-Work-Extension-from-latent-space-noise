@@ -1,8 +1,8 @@
 import numpy as np
 from utils import *
 
-invert_path = ROOT.parent / 'data' / 'invert' / 'distribution_check_val'
-invert_path_rk4 = ROOT.parent / 'data' / 'invert' / 'from_val_rk4'
+invert_path = ROOT.parent / 'Data' / 'invert' / 'distribution_check_val'
+invert_path_rk4 = ROOT.parent / 'Data' / 'invert' / 'from_val_rk4'
 
 def distribution_check(path, ds='euler'):
     Z, _, _ = load_invert(path)

@@ -13,7 +13,7 @@ from .config import PROJECT_ROOT
 # against cwd: launched from the repo root they wrote one level ABOVE the repo,
 # so the figures ended up outside it.
 VISUAL_DIR   = PROJECT_ROOT / 'Visual'
-PERF_DIR     = PROJECT_ROOT / 'Performance'
+PERF_DIR     = PROJECT_ROOT / 'Condition_model' / 'Result'
 
 
 def _sha256(path, chunk=1 << 20):

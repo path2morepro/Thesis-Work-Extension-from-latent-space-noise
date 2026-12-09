@@ -8,15 +8,15 @@ only answers "where do the latents come from" when --latent names an OU arm.
                                                               from a fitted net
 
 Both arms are c2-only fits: the latents are treated as unit variance, so only
-alpha is modelled (Analysis/fit.py, c2_mle). Both were fitted on the Euler
-latents of data/invert/from_val (the VAL split), so forecasting on test is
+alpha is modelled (OU_process/fit.py, c2_mle). Both were fitted on the Euler
+latents of Data/invert/from_val (the VAL split), so forecasting on test is
 honest.
 
-    ou_no_x0   Analysis/Models/c2_euler_withoutx0.pt   TimeVaryingOU
-               c2(lead, ch, y), two Fourier modes in y (Analysis/tvOU.py).
+    ou_no_x0   OU_process/Models/c2_euler_withoutx0.pt   TimeVaryingOU
+               c2(lead, ch, y), two Fourier modes in y (./train_ou.sh --x0 no --fit c2).
                alpha varies with lead but is flat across the box, so this is
                effectively a per-lead scalar.
-    ou_x0      Analysis/Models/c2_euler.pt             X0ConditionedOU
+    ou_x0      OU_process/Models/c2_euler.pt             X0ConditionedOU
                c2(lead, ch, y, x0). The anchor state goes through a whole-box
                dilated CNN and tilts a per-pixel linear readout (FiLM-style:
                a conditional linear layer, base + A(lead,ch,y) . F(x0)).
@@ -25,31 +25,23 @@ honest.
                alpha spans 0.35..0.92 against 0.767..0.774).
 """
 import os
-import sys
 from pathlib import Path
 
 import torch
 
-# Analysis/ is not a package and fit.py does `from utils import *`, so it has to
-# be imported with Analysis on sys.path. Put it FIRST: `utils` must resolve to
-# Analysis/utils.py, not Condition_model/utils.py (which is only ever imported
-# as Condition_model.utils, so the two never collide in sys.modules).
-ANALYSIS = Path(__file__).resolve().parents[1] / 'Analysis'
-if str(ANALYSIS) not in sys.path:
-    sys.path.insert(0, str(ANALYSIS))
-os.environ.setdefault('MPLBACKEND', 'Agg')          # Analysis/utils.py imports pyplot
+os.environ.setdefault('MPLBACKEND', 'Agg')          # OU_process/fit.py imports pyplot
+from OU_process.fit import CNNFeatures, TimeVaryingOU, X0ConditionedOU   # noqa: E402
+from OU_process.fit import get_latents as ou_latents                     # noqa: E402
 
-from fit import CNNFeatures, TimeVaryingOU, X0ConditionedOU   # noqa: E402
-from utils import get_latents as ou_latents                   # noqa: E402
-
-MODELS = ANALYSIS / 'Models'
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+MODELS = PROJECT_ROOT / 'OU_process' / 'Models'
 
 # Architectures must match the fits exactly, or the state dicts will not load.
-# ou_no_x0 : the model of Analysis/tvOU.py (y_dim 4).
-#            val_nll is the value recorded in data/forecasting/ou_no_x0/meta.json,
+# ou_no_x0 : the preset --x0 no --fit c2 of OU_process/train_ou.py (y_dim 4).
+#            val_nll is the value recorded in Data/forecasting/ou_no_x0/meta.json,
 #            measured on the checkpoint that wrote that folder (sha 196dc9...);
 #            the file on disk has since been refitted.
-# ou_x0    : the CONFIG of Analysis/tvOU_x0.py; saved at the last epoch.
+# ou_x0    : the preset --x0 own --fit c2 of OU_process/train_ou.py; saved at the last epoch.
 ARMS = {
     'ou_no_x0': dict(
         ckpt=MODELS / 'c2_euler_withoutx0.pt',
@@ -91,7 +83,7 @@ class _Contiguous(torch.nn.Module):
     """Pass-through wrapper that makes the model's c2 contiguous. Needed for pairing.
 
     Both nets end in `h[..., 0]`, a strided VIEW of the (..., n_heads) tensor, so
-    c2 comes back non-contiguous. Analysis.get_latents then builds alpha from it
+    c2 comes back non-contiguous. fit.get_latents then builds alpha from it
     (also non-contiguous), and `alpha[:, :, k-1] * xi` inherits that layout, so
     the `torch.randn_like(xi)` of the NEXT step fills a non-contiguous tensor --
     which draws the same count of normals but lays them out in a different order,
@@ -120,10 +112,10 @@ def make_latent_fn(model, needs_x0):
     """A latent_fn for perform_continuous_forecasting, one window at a time.
 
     x0 arrives from the forecast loop already divided by NORM_STD (2660), which
-    is exactly the scaling Analysis/utils.get_window used for training, so it
+    is exactly the scaling OU_process/fit.get_window used for training, so it
     goes to the net as is.
 
-    One window per call (N=1) matters for the pairing: Analysis.get_latents then
+    One window per call (N=1) matters for the pairing: fit.get_latents then
     draws randn(1, ens, C, H, W) for lead 1 and one randn_like per lead, the
     same stream in the same order as forecasting.get_latent_chain. Same
     per-window seed therefore gives every arm the same innovations, and a

@@ -5,9 +5,9 @@ from natsort import natsorted
 from utils import *  
 import Condition_model.utils as cmu   
 
-data_path = ROOT.parent / 'data'
+data_path = ROOT.parent / 'Data'
 figure_path = ROOT / 'Result'
-forecasting_path = ROOT.parent / 'data' / 'predict_constant_alpha'
+forecasting_path = ROOT.parent / 'Data' / 'predict_constant_alpha'
 
 # 1. 24 hours continuous forecasting metrcs figures
 pred_files  = natsorted(forecasting_path.glob('sample*_predicts.npy'))
@@ -26,7 +26,7 @@ cmu.plot_metrics(metrics, figure_path / 'metrics24h.png')
 # 2. SQG data and latent space data visualization
 visual_basepath = Path('/home/trace/Documents/Msc thesis writing/liuthesis-master/figures')
 X_sample = truth[0, ...]
-Z, _, _ = load_invert(ROOT.parent / 'data' / 'invert' / 'from_val')
+Z, _, _ = load_invert(ROOT.parent / 'Data' / 'invert' / 'from_val')
 Z_sample = Z[0, ...]
 
 ts = [0, 1, 2, 3, 23]
@@ -46,10 +46,10 @@ visualize_frames(X_sample, ts, 'sqg')
 
 # 3. Temporal Difference
 preds24_10 = preds24[:, :, :10, ...]   # first 10 members, to match the 10-member runs below
-fixed_noise_path = ROOT.parent / 'data' / 'forecasting' / 'fixed_noise'
-uncorrelated_noise_path = ROOT.parent / 'data' / 'forecasting' / 'uncorrelated_noise'
-ou_x0_path = ROOT.parent / 'data' / 'forecasting' / 'ou_x0'
-ou_no_x0_path =  ROOT.parent / 'data' / 'forecasting' / 'ou_no_x0'
+fixed_noise_path = ROOT.parent / 'Data' / 'forecasting' / 'fixed_noise'
+uncorrelated_noise_path = ROOT.parent / 'Data' / 'forecasting' / 'uncorrelated_noise'
+ou_x0_path = ROOT.parent / 'Data' / 'forecasting' / 'ou_x0'
+ou_no_x0_path =  ROOT.parent / 'Data' / 'forecasting' / 'ou_no_x0'
 
 def load_data(path, type='predicts'):
     files = natsorted(path.glob(f'traj*initial*_{type}.npy'))

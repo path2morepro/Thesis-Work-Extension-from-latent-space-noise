@@ -23,7 +23,7 @@ Trains p(x_{t+k} | x_t, lead=k) via linear stochastic interpolant.
 Key changes from original:
 - Dataset now samples anchor t from any valid frame (not just frame 0).
 - max_lead=24, leads 1..24; lead 0 dropped — the forecast path never queries it.
-- Train/val are separate DIRECTORIES (data/train, data/val); no in-folder split.
+- Train/val are separate DIRECTORIES (Data/train, Data/val); no in-folder split.
 - Anchors are redrawn every epoch via dataset.set_epoch(epoch).
 - LABEL_DROPOUT=0.0 (CFG not used in this project).
 """

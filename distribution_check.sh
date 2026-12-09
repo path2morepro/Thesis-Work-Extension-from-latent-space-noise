@@ -7,8 +7,8 @@
 # chi-square), global parameters (mean / variance against N(0,1)) and the
 # power spectrum.
 #
-#   euler   data/invert/distribution_check_val   -> Analysis/Result/DistributionCheck
-#   rk4     data/invert/from_val_rk4             -> Analysis/Result/DistributionCheck/RK4
+#   euler   Data/invert/distribution_check_val   -> Analysis/Result/DistributionCheck
+#   rk4     Data/invert/from_val_rk4             -> Analysis/Result/DistributionCheck/RK4
 #
 # The figures of that dataset are overwritten.
 set -euo pipefail

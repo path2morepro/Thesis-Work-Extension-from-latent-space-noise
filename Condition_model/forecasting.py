@@ -244,7 +244,7 @@ def perform_arci_forecasting(n_traj=50, ens=20, alpha=ALPHA_CONST, micro_ens=5,
                         metrics are plain sums over trajectories, so a
                         resumed run gives the same numbers as one pass.
 
-    Writes to data/{dirname}/:
+    Writes to Data/{dirname}/:
         sample{NN}_predicts.npy  (n_lead, ens, C, H, W) float32
         sample{NN}_truth.npy     (n_lead,      C, H, W) float32
         traj_ids.npy             which trajectory each sample came from
@@ -335,7 +335,7 @@ def perform_arci_forecasting(n_traj=50, ens=20, alpha=ALPHA_CONST, micro_ens=5,
     (save_dir / 'meta.json').write_text(json.dumps({
         'created':       time.strftime('%Y-%m-%dT%H:%M:%S%z'),
         'alpha':         alpha,
-        'alpha_source':  'pooled lag-1 correlation of data/invert/from_val '
+        'alpha_source':  'pooled lag-1 correlation of Data/invert/from_val '
                          '(1200 windows, raw, compute_scalar_alpha)',
         'latent_chain':  'get_latent_chain: one AR(1) chain over all leads, '
                          'variance preserving, not reset at AR boundaries',
@@ -472,7 +472,7 @@ def perform_continuous_forecasting(
         plot             : write metrics.png (needs metrics). Never plots tdiff.
         resume           : skip windows whose two output files already exist
 
-    Writes into data/forecasting/<dirname>/:
+    Writes into Data/forecasting/<dirname>/:
         traj{T}initial{A}_predicts.npy   (n_lead, ens, C, H, W) normalised
         traj{T}initial{A}_truth.npy      (n_lead, C, H, W)      normalised
         metrics.npz / metrics.png        rmse, crps, ssr, spread, counts
@@ -688,9 +688,9 @@ def main():
                    help='members per forward call. 5 -> 120 rows -> 2.2 GiB; '
                         'a full ens=10 window is 240 rows -> 4.2 GiB on a 6 GB card.')
     p.add_argument('--dirname', default=None,
-                   help='output directory. arci: under data/ (default '
+                   help='output directory. arci: under Data/ (default '
                         'predict_constant_alpha). continuous: under '
-                        'data/forecasting/ (default by latent: uncorrelated_noise '
+                        'Data/forecasting/ (default by latent: uncorrelated_noise '
                         '/ fixed_noise / correlated_noise / the OU arm name)')
     p.add_argument('--no-resume', action='store_true',
                    help='recompute even if the output files exist')
@@ -754,7 +754,7 @@ def main():
         return
 
     # An OU arm: the fitted model drives the latent chain.
-    from .latents import ARMS, load_arm, make_latent_fn, report_alpha, ANALYSIS
+    from .latents import ARMS, load_arm, make_latent_fn, report_alpha, PROJECT_ROOT
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     spec  = ARMS[a.latent]
@@ -767,10 +767,10 @@ def main():
         latent_fn   = make_latent_fn(model, spec['needs_x0']),
         latent_meta = {
             'kind':     a.latent,
-            'model':    str(spec['ckpt'].relative_to(ANALYSIS.parent)),
+            'model':    str(spec['ckpt'].relative_to(PROJECT_ROOT)),
             'sha256':   _sha256(spec['ckpt']),
             'class':    type(model).__name__,
-            'fit_data': 'data/invert/from_val (Euler latents, val split)',
+            'fit_data': 'Data/invert/from_val (Euler latents, val split)',
             'note':     spec['note'],
             'val_nll':  spec['val_nll'],
         },

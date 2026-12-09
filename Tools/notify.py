@@ -138,7 +138,7 @@ def main():
         return
 
     if not topic and not has_email:
-        print('notify: no channel configured (see tools/notify.py docstring); skipped')
+        print('notify: no channel configured (see Tools/notify.py docstring); skipped')
         return
 
     results = []

@@ -53,7 +53,7 @@ class SQGLeadTimeDataset(Dataset):
     in the folder; 
     the trajectory id is carried along for traceability and is
     never used as an index, because ids and positions are different now
-    (data/val holds ids 1200..1349 at positions 0..149).
+    (Data/val holds ids 1200..1349 at positions 0..149).
 
     Anchors are redrawn every epoch, so capping them at `anchors_per_file` sets
     the epoch SIZE without discarding data: a 100-frame file has 76 valid

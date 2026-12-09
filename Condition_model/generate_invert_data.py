@@ -23,7 +23,7 @@ CHECK_DIRNAME = 'distribution_check_{split}'
 
 
 # The (steps, order) that the plain, unsuffixed directory names belong to.
-# data/invert/from_val already holds 1200 windows made with these, and the
+# Data/invert/from_val already holds 1200 windows made with these, and the
 # alpha in use (0.7133258747) was measured on them, so that path must keep
 # meaning exactly one thing.
 BASELINE = (100, 1)
@@ -47,7 +47,7 @@ def out_dirs(split, steps=100, order=1, tag=None, outdir=None):
     `tag` puts a run in its own namespace, always carrying steps and order.
     Use it for anything that is a side experiment rather than THE set for a
     split: an integrator ladder run at steps=100 order=1 would otherwise be
-    written straight into data/invert/from_{split}, adding its windows to the
+    written straight into Data/invert/from_{split}, adding its windows to the
     1200 already there and overwriting the meta.json that records how those
     1200 were made. The provenance guard would not catch it either -- model,
     steps and order all match; only the anchor plan differs.
@@ -71,8 +71,8 @@ def existing_anchors(save_dir, traj_id):
 
     The filename is the only record of a window's anchor that survives
     independently of meta.json, and that matters because these folders get
-    populated by hand: data/invert/from_val_rk4 was seeded by copying 30
-    windows out of data/invert/RK4_distribution_check and has no meta.json at
+    populated by hand: Data/invert/from_val_rk4 was seeded by copying 30
+    windows out of Data/invert/RK4_distribution_check and has no meta.json at
     all. Reading the directory means a folder is described by what is in it,
     not by what some earlier RNG would have drawn.
     """
@@ -175,7 +175,7 @@ def perform_invert(
         tag              : namespace this run's output directories, so a side
                            experiment cannot be written into the main set for
                            a split. See out_dirs().
-        outdir           : exact directory name under data/invert/, overriding
+        outdir           : exact directory name under Data/invert/, overriding
                            both the default naming and `tag`.
 
     Returns the directory written to.
@@ -388,11 +388,11 @@ if __name__ == '__main__':
                         'this card -- off by default; here to re-measure, not to use.')
     p.add_argument('--tag', default=None,
                    help='namespace the output dirs (e.g. --tag ladder gives '
-                        'data/invert/ladder_val_steps=300_order=2). Use it for '
+                        'Data/invert/ladder_val_steps=300_order=2). Use it for '
                         'side experiments so they cannot be written into the '
                         'main from_<split> set.')
     p.add_argument('--outdir', default=None,
-                   help='exact directory name under data/invert/, overriding '
+                   help='exact directory name under Data/invert/, overriding '
                         '--tag and the default naming (e.g. RK4_distribution_check)')
     p.add_argument('--no-resume', action='store_true',
                    help='recompute windows even if their file already exists')
