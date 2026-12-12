@@ -6,7 +6,7 @@ __MACOSX/
 *.csv
 *.zarr
 .claude/
-
+*.xml
 
 logs/
 archive/

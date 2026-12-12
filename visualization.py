@@ -55,7 +55,7 @@ sqg_figure_path = ROOT / 'SQG_generation' / 'Result'
 
 GIF_TRAJ = 1350                                         # first test trajectory, in every forecast
 GIF_LEADS = 24
-GIF_FPS = 5
+GIF_FPS = 20
 
 
 # 1. continuous forecasting metrics

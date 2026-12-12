@@ -110,14 +110,15 @@ def visualize_results(x, n_col, vmax=None, interval=25):
         plt.colorbar(image, ax=ax, fraction=0.046, pad=0.04)
 
 
-    plt.tight_layout(rect=[0, 0, 1, 0.94])        # leave room for the +h title
+    fig_h = 3.5 * n_row
+    plt.tight_layout(rect=[0, 0, 1, 1 - 0.4 / fig_h])   # leave 0.4 inch on top for the +h title
 
     # I want this stupid function in function disappear
     def update(i, data, labels, n_lead, fig, axes, n_plots):
         abs_hour = i % n_lead + 1
         for j in range(n_plots):
             axes[j].images[0].set_data(data[j][i])
-        fig.suptitle(f'+{abs_hour}h', fontsize=10, y=0.98)
+        fig.suptitle(f'+{abs_hour}h', fontsize=10, y=1 - 0.08 / fig_h)
         return axes[:n_plots].tolist()
 
     anim = FuncAnimation(fig, update, 

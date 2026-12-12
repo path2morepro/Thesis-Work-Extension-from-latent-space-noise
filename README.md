@@ -4,19 +4,47 @@ Probabilistic forecasting of SQG turbulence with a conditional flow-matching
 model, where the latent noise driving each forecast lead is modelled as an
 Ornstein–Uhlenbeck (OU) process.
 
-Every stage has one entry point. The shell scripts in the repo root are the
-ones to use; they call the Python modules for you.
+
+## Visualization
+
+All animations show test trajectory 1350, hourly, channel 0 unless stated. The
+panels of one animation share the colour scale of the ground truth.
+
+**SQG data**: the trajectory itself, both channels, 100 hours.
+
+![SQG data](SQG_generation/Result/sqg.gif)
+
+**Forecast vs ground truth**: one ensemble member of the flow-matching
+forecast (constant OU latent), leads +1 to +24 h.
+
+![Forecast](Condition_model/Result/forecast.gif)
+
+**Ensemble**: three members of the same forecast against the ground truth,
+showing the spread between members.
+
+![Ensemble](Condition_model/Result/ensemble.gif)
+
+**Latent dynamics**: one window, the same random innovations, only the latent
+chain differs: constant OU (a = 0.71), time-varying OU (a_k fitted),
+independent noise (a = 0) and fixed noise (a = 1).
+
+![Latent dynamics](OU_process/Result/latent_dynamics.gif)
+
+**Constant vs time-varying OU**: the two OU chains against the ground truth.
+
+![Constant vs time-varying OU](OU_process/Result/ou_vs_tvou.gif)
 
 ## Layout
 
 ```
 SQG_generation/    SQG model that generates the trajectories
+  Result/          SQG data animation
 Condition_model/   flow-matching model: training, inversion, forecasting
   Models/          checkpoints (*.pth, not in git)
-  Result/          forecast metric figures
+  Result/          forecast metric figures and animations
 OU_process/        time-varying OU models of the latents
   Models/          OU checkpoints (*.pt)
-  Result/          OU loss curves, temporal-difference figures
+  Result/          OU loss curves, temporal-difference figures and animations
 Analysis/          distribution check of the inverted latents
   Result/          distribution-check figures
 Tools/             notify.py, optional run notifications
@@ -39,6 +67,13 @@ be trained or copied in (see `Condition_model/config.py` for the expected name).
 
 ## Pipeline
 
+The whole workflow at a glance: one column per data split (training,
+validation, test), the steps run on each, how their outputs feed the next step
+(solid arrows), where the trained flow model b_θ is used (dashed arrows), and
+which figures come out at the end (orange).
+
+![Pipeline overview](pipeline.svg)
+
 In order, each step reading what the previous ones wrote:
 
 | Step | Command | Writes |
@@ -49,7 +84,7 @@ In order, each step reading what the previous ones wrote:
 | 4. Check the latent distribution | `./distribution_check.sh --dataset euler\|rk4` | `Analysis/Result/DistributionCheck/` |
 | 5. Fit the OU models of the latents | `./train_ou.sh --x0 ... --fit ...` | `OU_process/Models/`, `OU_process/Result/` |
 | 6. Forecast | `./forecasting.sh start` | `Data/forecasting/`, `Data/predict_constant_alpha/` |
-| 7. Figures | `python visualization.py` | `Condition_model/Result/`, `OU_process/Result/` |
+| 7. Figures | `python visualization.py` | `*/Result/` |
 
 Steps 2, 3, 7 have no shell wrapper; run them with `--help` for their options.
 
@@ -177,13 +212,26 @@ Notes:
 ## `visualization.py`: thesis figures
 
 ```bash
-python visualization.py [--figure metrics|td|all]    # default all
+python visualization.py [--figure NAME]    # default all
 ```
 
 | `--figure` | Figures | Written to |
 |---|---|---|
 | `metrics` | RMSE / CRPS / SSR of the constant-alpha forecast, first 24 leads (`metrics24h.png`) and all 99 leads (`metrics.png`) | `Condition_model/Result/` |
 | `td` | temporal difference of the forecasts with different latent dynamics (`overview.png`, `fits.png`) | `OU_process/Result/` |
+| `sqg_gif` | `sqg.gif` | `SQG_generation/Result/` |
+| `forecast_gif`, `ensemble_gif` | `forecast.gif`, `ensemble.gif` | `Condition_model/Result/` |
+| `latent_gif`, `ou_gif` | `latent_dynamics.gif`, `ou_vs_tvou.gif` | `OU_process/Result/` |
+| `gif` | every animation | |
+| `all` | everything above | |
 
-Needs the forecasts of step 6. It only reads `Data/` and overwrites the figures
-of the chosen kind.
+Needs the forecasts of step 6. `latent_gif` and `ou_gif` also need a
+constant-OU continuous forecast of the same window, which `forecasting.sh` does
+not make:
+
+```bash
+python -m Condition_model.forecasting --mode continuous --latent constant --n-traj 1 --dirname constant_ou
+```
+
+It only reads `Data/` and overwrites the figures of the chosen kind. The
+animation speed is `GIF_FPS` in `visualization.py`.
