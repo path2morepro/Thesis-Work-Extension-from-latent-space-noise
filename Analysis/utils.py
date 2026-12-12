@@ -72,23 +72,27 @@ def plot_temporal_difference(diffs, filename='overview', out_dir=ROOT / 'Result'
     plt.close(fig)
 
 
-def visualize_results(x, n_col):
+def visualize_results(x, n_col, vmax=None, interval=25):
     '''
     The input should be a dictionary filled with data
     It would contain both predict and truth data
     They all should keep the same shape like (leads, 64, 64), like just take the first or the second level
+
+    vmax     : one colour range [-vmax, vmax] for every panel, so they can be compared;
+               None = each panel scaled by its own first frame
+    interval : milliseconds per frame
     '''
     labels = list(x.keys())
     data = list(x.values())
     # let's do some check math.ceil(7 / 2)t first
     assert isinstance(labels[0], str), "The key should be string"
-    assert data[0].shape == (24, 64, 64), f"The dimension of data is incorrect, it's {data[0].shape}."
+    assert all(d.shape == data[0].shape for d in data), f"All panels need the same shape, got {[d.shape for d in data]}."
 
     leads = data[0].shape[0]
     n_plots = len(x) 
     n_row = math.ceil(n_plots / n_col)
     assert n_row != 0, "Check if you have enough data to fill with a column."
-    fig, axes = plt.subplots(n_row, n_col, figsize=(7, 3.5 * n_row))
+    fig, axes = plt.subplots(n_row, n_col, figsize=(3.5 * n_col, 3.5 * n_row))
     axes = np.atleast_1d(axes).flatten()
 
     # for ax in axes[n_plots:]:
@@ -97,28 +101,28 @@ def visualize_results(x, n_col):
     for i, ax in enumerate(axes):
         if i >= n_plots:
             ax.axis('off')
-            break
+            continue
         ax.set_title(labels[i])
         ax.set_xticks([]); ax.set_yticks([])
-        abs_max = np.max(np.abs(data[i][0]))
+        abs_max = np.max(np.abs(data[i][0])) if vmax is None else vmax
 
         image = axes[i].imshow(data[i][0], cmap='RdBu_r', vmin=-abs_max, vmax=abs_max)
         plt.colorbar(image, ax=ax, fraction=0.046, pad=0.04)
 
 
-    plt.tight_layout()
+    plt.tight_layout(rect=[0, 0, 1, 0.94])        # leave room for the +h title
 
     # I want this stupid function in function disappear
     def update(i, data, labels, n_lead, fig, axes, n_plots):
         abs_hour = i % n_lead + 1
         for j in range(n_plots):
             axes[j].images[0].set_data(data[j][i])
-        fig.suptitle(f'+{abs_hour}h', fontsize=10, y=1.02)
+        fig.suptitle(f'+{abs_hour}h', fontsize=10, y=0.98)
         return axes[:n_plots].tolist()
 
     anim = FuncAnimation(fig, update, 
                         fargs=(data, labels, leads, fig, axes, n_plots),
-                        frames=leads, interval=25)
+                        frames=leads, interval=interval)
     plt.close(fig)
     return anim  
 
